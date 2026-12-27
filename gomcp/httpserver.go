@@ -48,7 +48,7 @@ const (
 	defaultReadHeaderTimeout = 10 * time.Second
 	defaultReadTimeout       = 30 * time.Second
 	defaultIdleTimeout       = 120 * time.Second
-	defaultWriteTimeout      = 60 * time.Second // per response, after the handler returns
+	defaultWriteTimeout      = 60 * time.Second // per chunk of a response
 )
 
 // newHTTPServer builds the http.Server used by ListenAndServe and Serve.
@@ -202,21 +202,34 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // the client prefers that.
 func writeRPC(w http.ResponseWriter, r *http.Request, code int, resp any) {
 	body := encodeResponse(resp)
-	if r.Context().Value(ownServerKey{}) != nil {
-		// Bound the write, not the handler, so a client that stops reading
-		// cannot pin the connection. net/http clears it after the request.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
-	}
 	if code == http.StatusOK && wantsSSE(r.Header.Get("Accept")) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(code)
-		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", body)
+		writeBody(w, r, []byte(fmt.Sprintf("event: message\ndata: %s\n\n", body)))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_, _ = w.Write(append(body, '\n'))
+	writeBody(w, r, append(body, '\n'))
+}
+
+// writeBody writes b. On our own http.Server a client that stops reading is
+// cut off, so it cannot pin the connection; one that is merely slow is not,
+// since every chunk renews the deadline. net/http clears it afterwards.
+func writeBody(w http.ResponseWriter, r *http.Request, b []byte) {
+	const chunk = 64 << 10
+	own := r.Context().Value(ownServerKey{}) != nil
+	for len(b) > 0 {
+		if own {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+		}
+		n, err := w.Write(b[:min(chunk, len(b))])
+		if err != nil {
+			return
+		}
+		b = b[n:]
+	}
 }
 
 // wantsSSE reports whether the client's Accept header asks for SSE in

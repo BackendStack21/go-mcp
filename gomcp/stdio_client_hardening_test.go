@@ -194,26 +194,33 @@ func TestStdioQueuedCallsAreDropped(t *testing.T) {
 	}
 }
 
-// A null-id error may be about an earlier request that timed out. The next
-// call must not be blamed for it, since the server does run that one.
-func TestStdioNullIDErrorOfAbandonedCall(t *testing.T) {
+// A null-id error is about the largest request outstanding: only size makes
+// a line of ours unreadable. So a small call is not blamed for a big one that
+// timed out, and a big one is not left hanging because of a small one.
+func TestStdioNullIDErrorAttribution(t *testing.T) {
 	t.Parallel()
-	c := shellServer(t, `read a; read cancelled; read b
-echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"too large"}}'
-echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"mine"}]}}'
-read c
-echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"too large"}}'; read d`)
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	if _, err := c.CallTool(ctx, "big", nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v", err)
+	const tooLarge = `echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"too large"}}'`
+	big := map[string]any{"a": strings.Repeat("x", 1000)}
+	timeOut := func(c *StdioClient, args map[string]any) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if _, err := c.CallTool(ctx, "t", args); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v", err)
+		}
 	}
-	if out, err := c.CallTool(shortCtx(t), "small", nil); err != nil || out != "mine" {
-		t.Fatalf("CallTool = %q, %v", out, err)
+
+	c := shellServer(t, `read a; read cancelled; read b; `+tooLarge+`
+echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"mine"}]}}'; read c`)
+	timeOut(c, big)
+	if out, err := c.CallTool(shortCtx(t), "t", nil); err != nil || out != "mine" {
+		t.Errorf("small after big: %q, %v", out, err)
 	}
-	// With that settled, the next such error does belong to its call.
+
+	c = shellServer(t, `read a; read cancelled; read b; `+tooLarge+`; read c`)
+	timeOut(c, nil)
 	var re *RPCError
-	if _, err := c.CallTool(shortCtx(t), "big", nil); !errors.As(err, &re) {
-		t.Fatalf("err = %v", err)
+	if _, err := c.CallTool(shortCtx(t), "t", big); !errors.As(err, &re) {
+		t.Errorf("big after small: %v", err)
 	}
 }

@@ -106,15 +106,19 @@ func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 	var errs []error
 	walkSchema(root, nil, true, &out, &errs)
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
-	seen := make(map[string]bool, len(out))
+	count := make(map[string]int, len(out))
 	for _, h := range out {
-		name := strings.ToLower(h.name)
-		if seen[name] {
-			errs = append(errs, fmt.Errorf("duplicate %s %q", schemaHeaderKey, h.name))
-		}
-		seen[name] = true
+		count[strings.ToLower(h.name)]++
 	}
-	return out, errors.Join(errs...)
+	valid := out[:0]
+	for _, h := range out {
+		if count[strings.ToLower(h.name)] > 1 { // one header cannot carry two arguments
+			errs = append(errs, fmt.Errorf("duplicate %s %q", schemaHeaderKey, h.name))
+			continue
+		}
+		valid = append(valid, h)
+	}
+	return valid, errors.Join(errs...)
 }
 
 // walkSchema visits a schema node. reachable is true only along a chain of

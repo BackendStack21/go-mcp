@@ -872,10 +872,15 @@ type StdioClient struct {
 	writing chan struct{}
 
 	pendingMu  sync.Mutex
-	pending    map[int64]chan stdioReply
-	abandoned  int // requests sent, given up on, and not answered since
+	pending    map[int64]stdioCall
+	abandoned  map[int64]int // sizes of requests sent but no longer awaited
 	closed     bool
 	readerDone chan struct{}
+}
+
+type stdioCall struct {
+	reply chan stdioReply
+	size  int // of the request
 }
 
 type stdioReply struct {
@@ -906,7 +911,8 @@ func NewStdioClient(path string, args ...string) (*StdioClient, error) {
 		cmd:        cmd,
 		stdin:      stdin,
 		writing:    make(chan struct{}, 1),
-		pending:    make(map[int64]chan stdioReply),
+		pending:    make(map[int64]stdioCall),
+		abandoned:  make(map[int64]int),
 		readerDone: make(chan struct{}),
 	}
 	sc.core = &clientCore{c: sc}
@@ -942,15 +948,9 @@ func (c *StdioClient) readLoop(r io.Reader) {
 		}
 		var ch chan stdioReply
 		if id, ok := parseResponseID(env.ID); ok {
-			if ch = c.takePending(id); ch == nil {
-				c.settleAbandoned()
-			}
+			ch = c.takePending(id)
 		} else if len(env.Error) > 0 && (len(env.ID) == 0 || string(env.ID) == "null") {
-			// The server could not read some request's id (it may have been
-			// too large). If only one is unanswered, it was that one.
-			if !c.settleAbandoned() {
-				ch = c.takeOnlyPending()
-			}
+			ch = c.takeUnreadable()
 		}
 		if ch != nil {
 			ch <- stdioReply{body: line} // buffered cap 1; never blocks
@@ -958,59 +958,66 @@ func (c *StdioClient) readLoop(r io.Reader) {
 	}
 }
 
-// takePending removes and returns the channel waiting on id, if any.
+// takePending removes and returns the channel waiting on id, if any. The
+// server reads our lines in order, so a reply also shows that it will not
+// complain about an earlier one any more.
 func (c *StdioClient) takePending(id int64) chan stdioReply {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	ch := c.pending[id]
+	call := c.pending[id]
 	delete(c.pending, id)
-	return ch
+	for old := range c.abandoned {
+		if old <= id {
+			delete(c.abandoned, old)
+		}
+	}
+	return call.reply
 }
 
-// abandon gives up on a request that was sent, counting it as unanswered
-// unless its reply has already been delivered.
+// abandon stops waiting for a request that was sent. It stays on record,
+// because the server may yet answer it with an error that names no id.
 func (c *StdioClient) abandon(id int64) {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	if _, waiting := c.pending[id]; waiting {
+	if call, waiting := c.pending[id]; waiting {
 		delete(c.pending, id)
-		c.abandoned++
+		c.abandoned[id] = call.size
 	}
 }
 
-// settleAbandoned counts one abandoned request as answered. It reports
-// whether there was one.
-func (c *StdioClient) settleAbandoned() bool {
+// takeUnreadable returns the channel of the call that a null-id error is
+// about, or nil if that is an abandoned one. We only send valid JSON, so what
+// a server cannot read must be too large for it. That makes it the largest
+// request outstanding: if the error was for a smaller one, the largest has
+// been, or will be, refused as well.
+func (c *StdioClient) takeUnreadable() chan stdioReply {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	if c.abandoned == 0 {
-		return false
+	var largest int64
+	size := -1
+	for id, call := range c.pending {
+		if call.size > size {
+			largest, size = id, call.size
+		}
 	}
-	c.abandoned--
-	return true
-}
-
-// takeOnlyPending is takePending for when exactly one call is waiting.
-func (c *StdioClient) takeOnlyPending() chan stdioReply {
-	c.pendingMu.Lock()
-	defer c.pendingMu.Unlock()
-	if len(c.pending) != 1 {
-		return nil
+	for id, s := range c.abandoned {
+		if s > size {
+			largest, size = id, s
+		}
 	}
-	for id, ch := range c.pending {
-		delete(c.pending, id)
-		return ch
-	}
-	return nil
+	reply := c.pending[largest].reply
+	delete(c.pending, largest)
+	delete(c.abandoned, largest)
+	return reply
 }
 
 // failAllPending unblocks every waiting call.
 func (c *StdioClient) failAllPending(err error) {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	for id, ch := range c.pending {
+	for id, call := range c.pending {
 		delete(c.pending, id)
-		ch <- stdioReply{err: err}
+		call.reply <- stdioReply{err: err}
 	}
 }
 
@@ -1073,9 +1080,13 @@ func (c *StdioClient) call(ctx context.Context, msg outbound, out any) error {
 
 	ch := make(chan stdioReply, 1)
 	c.pendingMu.Lock()
-	c.pending[id] = ch
+	c.pending[id] = stdioCall{reply: ch, size: len(payload)}
 	c.pendingMu.Unlock()
-	defer c.takePending(id)
+	defer func() { // on the way out by error; otherwise already removed
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+	}()
 
 	// initialize is the one request that may not be cancelled.
 	cancellable := msg.method != "initialize"

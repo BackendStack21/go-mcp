@@ -367,7 +367,7 @@ func FuzzStdioClientReader(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, in []byte) {
 		ch := make(chan stdioReply, 1)
-		c := &StdioClient{pending: map[int64]chan stdioReply{1: ch}, readerDone: make(chan struct{})}
+		c := &StdioClient{pending: map[int64]stdioCall{1: {reply: ch}}, readerDone: make(chan struct{})}
 		c.readLoop(bytes.NewReader(in))
 		if len(ch) != 1 || len(c.pending) != 0 {
 			t.Fatalf("%d replies, %d still pending", len(ch), len(c.pending))

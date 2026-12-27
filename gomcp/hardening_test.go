@@ -151,6 +151,21 @@ func TestNullAndMistypedArguments(t *testing.T) {
 	}
 }
 
+// null is a legitimate value wherever the declared type does not exclude it.
+func TestNullWhereAllowed(t *testing.T) {
+	s := InputSchema{Properties: map[string]Property{"n": {Type: "null"}, "any": {}, "opt": {}}, Required: []string{"n", "any", "undeclared"}}
+	args := map[string]any{"n": nil, "any": nil, "undeclared": nil, "opt": nil}
+	if err := s.validate(args); err != nil || len(args) != 4 {
+		t.Errorf("%v, left %v", err, args)
+	}
+	if err := s.validate(map[string]any{"n": 1.0, "any": nil, "undeclared": nil}); err == nil {
+		t.Error("a number is not null")
+	}
+	if err := s.validate(map[string]any{"n": nil, "any": nil}); err == nil {
+		t.Error("an absent argument is still missing")
+	}
+}
+
 func TestInitializeNeverNegotiatesModern(t *testing.T) {
 	srv := NewServer("i", "1")
 	for req, want := range map[string]string{
@@ -469,6 +484,16 @@ func TestInvalidAnnotationKeepsOthersEnforced(t *testing.T) {
 		"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t", "Mcp-Param-Region", "eu")
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "-32020") {
 		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
+// Two arguments cannot share a header, so neither is enforced and the tool
+// stays callable.
+func TestDuplicateAnnotationsAreDropped(t *testing.T) {
+	got, err := paramHeadersFromSchema(InputSchema{Properties: map[string]Property{
+		"a": {Type: "string", Header: "R"}, "b": {Type: "string", Header: "r"}, "c": {Type: "string", Header: "C"}}})
+	if err == nil || len(got) != 1 || got[0].name != "C" {
+		t.Errorf("%+v, %v", got, err)
 	}
 }
 
@@ -804,27 +829,29 @@ func TestClientNamesUnsendableArgument(t *testing.T) {
 // An application that mounts Handler keeps its own server's write timeout.
 func TestWriteDeadlineOnlyOnOwnServer(t *testing.T) {
 	srv := NewServer("w", "1")
+	srv.AddTool(Tool{Name: "big", Handler: func(context.Context, map[string]any) (string, error) { return strings.Repeat("x", 1<<20), nil }})
 	own := srv.newHTTPServer()
 	for name, tc := range map[string]struct {
 		ctx  context.Context
 		want bool
 	}{"mounted": {t.Context(), false}, "own": {own.BaseContext(nil), true}} {
 		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
-		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(testPing)).WithContext(tc.ctx)
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"big"}}`)).WithContext(tc.ctx)
 		r.Header.Set("Content-Type", "application/json")
 		own.Handler.ServeHTTP(w, r)
-		if w.set != tc.want {
-			t.Errorf("%s: deadline set = %v", name, w.set)
+		// It is renewed as a large body makes progress.
+		if tc.want && w.set < 3 || !tc.want && w.set != 0 || w.Body.Len() < 1<<20 || !json.Valid(w.Body.Bytes()) {
+			t.Errorf("%s: deadline set %d times for %d bytes", name, w.set, w.Body.Len())
 		}
 	}
 }
 
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
-	set bool
+	set int
 }
 
-func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.set = true; return nil }
+func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.set++; return nil }
 
 func TestListAllPageLimit(t *testing.T) {
 	page := 0

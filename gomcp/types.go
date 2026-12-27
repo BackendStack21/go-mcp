@@ -211,18 +211,18 @@ func normalizeSchema(schema any) any {
 }
 
 // validate checks args against the schema's required list and property types.
-// A declared optional argument sent as null is removed: null has none of the
-// declared types, so handlers see it as not sent.
+// Where the declared type excludes null, null counts as not sent: it fails a
+// required argument, and an optional one is removed before handlers see it.
 func (s InputSchema) validate(args map[string]any) error {
 	for _, name := range s.Required {
-		if v, ok := args[name]; !ok || v == nil {
+		if v, ok := args[name]; !ok || v == nil && !s.allowsNull(name) {
 			return fmt.Errorf("missing required argument %q", name)
 		}
 	}
 	for name, v := range args {
-		p, ok := s.Properties[name]
+		p := s.Properties[name]
 		switch {
-		case !ok || p.Type == "null":
+		case v == nil && s.allowsNull(name):
 		case v == nil:
 			delete(args, name)
 		case !matchesType(p.Type, v):
@@ -230,6 +230,12 @@ func (s InputSchema) validate(args map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// allowsNull reports whether null is a value of the named argument's type.
+func (s InputSchema) allowsNull(name string) bool {
+	typ := s.Properties[name].Type
+	return typ == "" || typ == "null"
 }
 
 // matchesType reports whether a decoded JSON value has the given JSON Schema
@@ -251,6 +257,8 @@ func matchesType(typ string, v any) bool {
 		_, ok = v.([]any)
 	case "object":
 		_, ok = v.(map[string]any)
+	case "null":
+		ok = v == nil
 	}
 	return ok
 }
