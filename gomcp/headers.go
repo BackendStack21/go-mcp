@@ -125,6 +125,7 @@ func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 
 // walkSchema visits a schema node. reachable is true only along a chain of
 // "properties" keywords from the root, the one place annotations may appear.
+// Only keywords that hold subschemas are followed; anything else is data.
 func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) error {
 	if list, ok := node.([]any); ok {
 		for _, n := range list {
@@ -141,14 +142,13 @@ func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) err
 	if raw, ok := schema[schemaHeaderKey]; ok {
 		name, _ := raw.(string)
 		typ, _ := schema["type"].(string)
-		prop := clip(strings.Join(path, "."))
 		switch {
 		case !reachable || len(path) == 0:
 			return fmt.Errorf("%s is only allowed on properties reachable through \"properties\" alone", schemaHeaderKey)
 		case !isHeaderToken(name):
-			return fmt.Errorf("property %q: invalid %s name %q", prop, schemaHeaderKey, clip(name))
+			return fmt.Errorf("property %q: invalid %s name %q", clip(strings.Join(path, ".")), schemaHeaderKey, clip(name))
 		case typ != "string" && typ != "integer" && typ != "boolean":
-			return fmt.Errorf("property %q: %s requires type string, integer, or boolean", prop, schemaHeaderKey)
+			return fmt.Errorf("property %q: %s requires type string, integer, or boolean", clip(strings.Join(path, ".")), schemaHeaderKey)
 		case len(*out) >= maxParamHeaders:
 			return fmt.Errorf("more than %d %s annotations", maxParamHeaders, schemaHeaderKey)
 		}
@@ -156,9 +156,7 @@ func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) err
 	}
 	for key, v := range schema {
 		switch key {
-		case "default", "const", "enum", "examples":
-			continue // data, not schemas
-		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies":
 			subs, _ := v.(map[string]any)
 			if len(path) >= maxHeaderDepth && len(subs) > 0 {
 				return fmt.Errorf("properties nested more than %d deep in a schema that uses %s", maxHeaderDepth, schemaHeaderKey)
@@ -169,7 +167,9 @@ func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) err
 					return err
 				}
 			}
-		default:
+		case "items", "prefixItems", "additionalItems", "unevaluatedItems", "contains",
+			"additionalProperties", "unevaluatedProperties", "propertyNames",
+			"allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contentSchema":
 			if err := walkSchema(v, path, false, out); err != nil {
 				return err
 			}

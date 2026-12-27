@@ -515,6 +515,8 @@ func TestInvalidAnnotationFailsClosed(t *testing.T) {
 func TestSoundAnnotationIsEnforced(t *testing.T) {
 	for name, schema := range map[string]string{
 		"escaped key": `{"properties":{"region":{"type":"string","x\u002dmcp-header":"Region"}}}`,
+		"data": `{"properties":{"region":{"type":"string","x-mcp-header":"Region","example":{"x-mcp-header":"A"}}},
+			"default":{"x-mcp-header":"B"},"dependentRequired":{"x-mcp-header":["b"]}}`,
 		"huge number": `{"properties":{"region":{"type":"string","x-mcp-header":"Region"},"n":{"maximum":1e400}}}`,
 	} {
 		srv := NewServer("a", "1")
