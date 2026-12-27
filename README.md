@@ -326,6 +326,8 @@ srv := gomcp.NewServer("my-server", "1.0.0")
 srv.ListenAndServe("localhost:8080") // blocks
 ```
 
+Before you listen on anything but `localhost`, read [Access control](#access-control-tokens-and-allowlists).
+
 `ListenAndServe` and `Serve` time out slow clients: a response must be read within 60 seconds plus one second per 8 KiB. If you mount `srv.Handler()` on your own `http.Server`, set its `ReadTimeout` and `WriteTimeout`.
 
 ### Client — `gomcp.NewHTTPClient(url)` / `gomcp.NewStdioClient(path, args...)`
@@ -349,35 +351,99 @@ Methods: `Initialize`, `NotifyInitialized`, `ListTools`, `CallTool`, `ListResour
 - The HTTP client refuses redirects to another origin: tool arguments and credentials go only to the server you named.
 - `Close` on a stdio client gives the server two seconds to exit after stdin closes, then kills it.
 
-### `srv.SetAuthToken(token string)` / `srv.SetAllowedOrigins(origins []string)`
+### Access control: tokens and allowlists
 
-Optional HTTP-transport hardening:
+These settings apply to HTTP only. A stdio server trusts whoever started it.
 
-- **Bearer auth** — when a token is set, every request must carry `Authorization: Bearer <token>`; anything else gets `401` with a `WWW-Authenticate: Bearer` challenge. Comparison is constant-time (`crypto/subtle`). Pair with any external token issuer (OAuth resource server, API gateway, or a plain static key).
-- **Origin allowlist** — when set, browser requests with an `Origin` not on the list get `403` (DNS-rebinding / CSRF defense, per 2025-11-25 spec guidance). Non-browser clients (no `Origin` header) are unaffected.
+They answer two different questions:
 
-- **Host check** — with neither authentication nor an allowlist set, a request that arrives on a loopback address gets `403` unless its `Host` is `localhost` or a loopback IP. Otherwise any web page could reach a local server by DNS rebinding. Any other name for the machine is refused too, such as a hosts-file alias, `host.docker.internal`, or the public name forwarded by a local reverse proxy. To use one, set a token or an allowlist.
+- **A token says who may call.** Every client must send it: scripts, other machines, and browsers.
+- **An allowlist says which web pages may call.** Browsers name the page in the `Origin` header. Other clients send no `Origin` and pass, so **an allowlist is not authentication**.
 
-  The check cannot protect an open server reached over a LAN address or a published container port, or behind a proxy that rewrites `Host` (nginx does by default). Set a token there. An allowlist also stops web pages, provided the proxy passes `Origin` on, but it does not stop other machines, which need not send one.
+#### What do I need?
 
-The first two default to off; stdio is never affected — its trust model is the user launching the process.
+| Your server | Set |
+|---|---|
+| Uses stdio | Nothing |
+| Listens on `localhost`, only for you | Nothing. Any program on the machine can call it, so set a token if you share the machine |
+| Can be reached from other machines: LAN, container port, public address | **Token**, over TLS |
+| Is behind a reverse proxy or tunnel | **Token**, even if the proxy is on the same machine |
+| Has users with their own accounts | [`SetAuthFunc`](#oauth-resource-server-rfc-9728), over TLS |
+| Is called by a web page | The above, plus an **allowlist** naming that page, and [CORS](#calling-the-server-from-a-web-page) |
 
-An empty token means *no authentication*, so check that the variable is actually set:
+Not sure? Set a token.
+
+#### Require a token
 
 ```go
 token := os.Getenv("MCP_TOKEN")
 if token == "" {
-    log.Fatal("MCP_TOKEN is not set")
+    log.Fatal("MCP_TOKEN is not set") // an empty token would mean no authentication
 }
 srv.SetAuthToken(token)
-srv.SetAllowedOrigins([]string{"https://claude.ai"})
+log.Fatal(srv.ListenAndServe("localhost:8080"))
 ```
+
+Clients send it as `Authorization: Bearer <token>`:
+
+```go
+c := gomcp.NewHTTPClientWithToken("http://localhost:8080", token)
+```
+
+`ListenAndServe` speaks plain HTTP. When the token crosses a network, put a TLS proxy in front, or serve `srv.Handler()` with your own `http.Server` and `ListenAndServeTLS`.
+
+#### Allow specific web pages
+
+```go
+srv.SetAllowedOrigins([]string{"https://app.example.com", "http://localhost:3000"})
+```
+
+- Entries must match the browser's `Origin` exactly: scheme, host, and any port other than the default, in lower case. There are no wildcards, paths, or trailing slashes.
+- Once you set a list, **every** page not on it is refused, local ones included. List them all.
+- Prefer `https://` origins. Never list `null`, which any page can produce.
+- The list replaces the built-in checks below.
+
+#### What happens with neither
+
+With no allowlist, go-mcp still refuses requests that look like [DNS rebinding](https://en.wikipedia.org/wiki/DNS_rebinding), where a hostile page makes the browser treat your server as its own:
+
+- **`Host` check:** a request that arrives over loopback must be addressed to `localhost` or a loopback IP. Hosts-file aliases, `host.docker.internal`, and public names passed on by a local proxy are refused.
+- **`Origin` check:** on any address, an `Origin` that is `null`, malformed, or plain `http://` and not local is refused.
+
+`SetAuthToken` turns both off, since a page cannot know the token. `SetAuthFunc` turns off only the `Host` check.
+
+These checks stop web pages, not other machines. Like an allowlist, they cannot help behind a proxy that removes or rewrites `Origin`. That is why both cases need a token.
+
+This is how a server on `localhost` answers:
+
+| Setup | No `Origin` (CLI, SDK) | Page on `http://localhost:3000` | Page on `https://app.example.com` | Page on `http://app.example.com` | `Origin: null` |
+|---|---|---|---|---|---|
+| Nothing set | ok | ok | ok | 403 | 403 |
+| Allowlist: `https://app.example.com` | ok | 403 | ok | 403 | 403 |
+| Token, sent correctly | ok | ok | ok | ok | ok |
+| Token, missing or wrong | 401 | 401 | 401 | 401 | 401 |
+| Token sent correctly, and that allowlist | ok | 403 | ok | 403 | 403 |
+| Auth func that accepts the request | ok | ok | ok | 403 | 403 |
+
+#### Calling the server from a web page
+
+"ok" above means the server answers. A browser also needs CORS headers before it lets a page on another origin send the request, and go-mcp sends none, not even for origins on the allowlist. Wrap `srv.Handler()` in CORS middleware that answers `OPTIONS` itself and allows the same origins. Do not let it allow `*`.
+
+#### Why was my request refused?
+
+| Response | Fix |
+|---|---|
+| `401 unauthorized` | Send `Authorization: Bearer <token>` with the right token |
+| `403 host not allowed` | Connect to `localhost`, or set a token |
+| `403 origin not allowed: set a token, …` | Set a token, or put the page's origin on the allowlist |
+| `403 origin not allowed` | Add the exact origin to the allowlist |
+| `401` or `405` on `OPTIONS` | Add CORS middleware |
 
 #### OAuth resource server (RFC 9728)
 
 For OAuth-protected deployments, plug in your own token validation and advertise where clients find the authorization server. go-mcp stays dependency-free: it validates nothing itself, you bring the verifier.
 
-- `srv.SetAuthFunc(fn func(r *http.Request) bool)` — custom authenticator run on every HTTP request. When set it **wins over** `SetAuthToken` (the static token is not consulted); returning `false` yields `401`. `nil` restores the default. Setting it also turns off the Host check above, so it must demand a credential that a web page cannot supply: never accept a request because it comes from a local address.
+- `srv.SetAuthFunc(fn func(r *http.Request) bool)` — custom authenticator run on every HTTP request. When set it **wins over** `SetAuthToken` (the static token is not consulted); returning `false` yields `401`. `nil` restores the default. It must demand a credential that a web page cannot supply: never accept a request because it comes from a local address, since a hostile page's requests do too.
 - `srv.SetResourceMetadataURL(url string)` — adds `resource_metadata="<url>"` to the `WWW-Authenticate: Bearer realm="mcp"` header of every `401`, so clients can discover the authorization server. Empty restores the plain challenge.
 - `srv.SetProtectedResourceMetadata(meta map[string]any)` — serves `meta` as JSON on `GET /.well-known/oauth-protected-resource`. The endpoint is public: it skips the auth, Origin, and Host checks. `nil` (default) disables it.
 
