@@ -54,6 +54,7 @@ Server.run()  ← dispatch loop
 ## Conventions
 
 - **Zero dependencies.** Only Go stdlib — `encoding/json`, `bufio`, `context`, `fmt`, `io`, `os`. Never add a third-party import to go.mod.
+- **The module path ends in `/v2`.** Import `github.com/BackendStack21/go-mcp/v2/gomcp`; the path without `/v2` is the v1 line.
 - **Interfaces over structs.** Handler signatures use `context.Context` + maps for extensibility. Future: typed generics.
 - **Tests use pipes.** Integration tests simulate stdio with `io.Pipe()`. E2E tests spawn a real subprocess via `os/exec`.
 - **Error codes follow JSON-RPC 2.0.** `-32700` = parse error (broken JSON), `-32600` = invalid request (well-formed JSON that is not a Request object, id `null`), `-32601` = method not found, `-32602` = invalid params (also: unknown tool or missing envelope field for 2026-07-28 requests), `-32603` = internal error (unencodable result), `-32000` = application error, `-32020` = HTTP header/body mismatch, `-32022` = unsupported protocol version.

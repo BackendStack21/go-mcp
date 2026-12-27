@@ -5,7 +5,7 @@
 Zero-dependency [Model Context Protocol](https://modelcontextprotocol.io) server framework for Go. Expose your Go code as **tools**, **resources**, and **prompts** that AI agents can call. Stdio and Streamable HTTP transports, plus clients for both. Single binary. No runtime.
 
 ```bash
-go get github.com/BackendStack21/go-mcp
+go get github.com/BackendStack21/go-mcp/v2
 ```
 
 ---
@@ -22,7 +22,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/BackendStack21/go-mcp/gomcp"
+	"github.com/BackendStack21/go-mcp/v2/gomcp"
 )
 
 func main() {
@@ -521,6 +521,20 @@ A `2026-07-28` request declares itself in `params._meta` with `io.modelcontextpr
 2026-only result fields (`resultType`, `ttlMs`, `cacheScope`, `_meta`) are emitted only when the client declares protocol version `2026-07-28`. Older clients keep seeing the pre-2026 JSON shape. `cacheScope` defaults to `private` when HTTP auth is configured and `public` otherwise.
 
 Not implemented: `subscriptions/listen`, resource templates, and cancelling a running handler over stdio (messages are handled one at a time; bound handlers with `HandlerTimeout`).
+
+---
+
+## Upgrading from v1
+
+v2 has its own module path, so `go get -u` does not move you to it. Change the imports, then tidy:
+
+```bash
+go get github.com/BackendStack21/go-mcp/v2
+# in your code: github.com/BackendStack21/go-mcp/gomcp → github.com/BackendStack21/go-mcp/v2/gomcp
+go mod tidy
+```
+
+The package is still called `gomcp`. Read the [v2.0.0 release notes](https://github.com/BackendStack21/go-mcp/releases/tag/v2.0.0) before you deploy: v2 refuses some requests and arguments that v1 accepted.
 
 ---
 
