@@ -37,12 +37,11 @@ import (
 //
 // With no authentication and no allowed origins set, a request that arrives on
 // a loopback address gets 403 unless its Host is localhost or a loopback
-// address, so that web pages cannot reach it by DNS rebinding. In case a proxy
-// has rewritten Host, it also gets 403 if its Origin is "null" or a plain http
-// one that is not local; that applies with SetAuthFunc too. Neither check
-// protects an open server reached over any other address, such as a LAN one, a
-// published container port or a Unix socket, or behind a proxy that removes or
-// rewrites Origin.
+// address, so that web pages cannot reach it by DNS rebinding. On any address,
+// and with SetAuthFunc too, it also gets 403 if its Origin is "null", malformed,
+// or a plain http one that is not local. Neither check helps behind a proxy
+// that removes or rewrites Origin, and neither keeps out other machines, which
+// need not send one: set a token for those.
 //
 // ListenAndServe and Serve time out slow clients. When mounting the Handler on
 // an http.Server of your own, set its ReadTimeout and WriteTimeout.
@@ -115,9 +114,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Origin check first: a cross-site request never reaches dispatch.
-	if len(allowedOrigins) > 0 && r.Header.Get("Origin") != "" && !containsString(allowedOrigins, r.Header.Get("Origin")) {
-		http.Error(w, "origin not allowed", http.StatusForbidden)
-		return
+	if len(allowedOrigins) > 0 {
+		for _, origin := range r.Header.Values("Origin") {
+			if origin != "" && !containsString(allowedOrigins, origin) {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+		}
 	}
 	// Without an allowlist, look for signs of DNS rebinding instead. A static
 	// token needs neither check. An auth func gets the second one, as it may
@@ -127,7 +130,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "host not allowed: use localhost or a loopback address, or configure authentication or allowed origins on the server", http.StatusForbidden)
 			return
 		}
-		if rebindableOriginOnLoopback(r) {
+		if rebindableOrigin(r) {
 			http.Error(w, "origin not allowed: set a token, or add an http origin to the allowed origins on the server", http.StatusForbidden)
 			return
 		}
@@ -236,19 +239,19 @@ func foreignHostOnLoopback(r *http.Request) bool {
 	return ok && isLoopback(local.String()) && !isLoopback(r.Host)
 }
 
-// rebindableOriginOnLoopback reports whether a request that arrived on a
-// loopback address comes from a page that could be using DNS rebinding. This
-// still shows when a proxy has rewritten Host. Such a page has a plain http
-// origin, since the attacker has no certificate that a server of ours would
-// present, or hides it as "null". Pages on this machine and https ones pass.
-func rebindableOriginOnLoopback(r *http.Request) bool {
-	local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
-	if !ok || !isLoopback(local.String()) {
-		return false
-	}
+// rebindableOrigin reports whether a request comes from a page that could be
+// using DNS rebinding. Unlike Host, this still shows when a proxy sits in
+// front, and it does not depend on the address the request arrived on. Such a
+// page has a plain http origin, since the attacker has no certificate that a
+// server of ours would present, or hides it as "null". Anything else that is
+// not an origin is refused as well. Pages on this machine and https ones pass.
+func rebindableOrigin(r *http.Request) bool {
 	for _, origin := range r.Header.Values("Origin") {
-		scheme, host, _ := strings.Cut(origin, "://")
-		if strings.EqualFold(origin, "null") || strings.EqualFold(scheme, "http") && !isLoopback(host) {
+		if origin == "" {
+			continue // as good as absent
+		}
+		scheme, host, ok := strings.Cut(origin, "://")
+		if !ok || strings.EqualFold(scheme, "http") && !isLoopback(host) {
 			return true
 		}
 	}

@@ -15,9 +15,9 @@
 
 ## How you rate severity
 - Critical: bypassing bearer auth or invoking a tool without a valid token when one is set; remote code execution.
-- High: Origin allowlist bypass (DNS rebinding / CSRF from a browser); a web page calling a tool on a server reached over loopback that has neither a token nor an allowlist, by getting past its `Host` and `Origin` checks; a single message crashing the server process (unrecovered panic) or deadlocking it; path traversal in resource/path helpers; a malicious server crashing or hijacking a client.
+- High: Origin allowlist bypass (DNS rebinding / CSRF from a browser); a web page calling a tool on a server that has neither a token nor an allowlist, by getting past its `Host` (loopback only) and `Origin` checks; a single message crashing the server process (unrecovered panic) or deadlocking it; path traversal in resource/path helpers; a malicious server crashing or hijacking a client.
 - Medium: request size or timeout limits not enforced (memory/CPU exhaustion), response mix-ups between concurrent requests, information leaks in error messages.
 - Low: spec non-conformance without security impact, hardening suggestions.
 
 ## Anything to leave alone
-- Behavior of `examples/` servers, and anonymous access to HTTP deployments where the operator chose not to set a token or Origin allowlist (documented as optional). This does not cover bypasses of the `Host` and `Origin` checks that protect such servers over loopback from web pages. Their documented limits are deliberate: LAN addresses, published container ports, Unix sockets, and proxies that remove or rewrite `Origin`.
+- Behavior of `examples/` servers, and anonymous access to HTTP deployments where the operator chose not to set a token or Origin allowlist (documented as optional). This does not cover bypasses of the `Host` and `Origin` checks that protect such servers from web pages. Their documented limits are deliberate: other machines that send no `Origin`, and proxies that remove or rewrite it.

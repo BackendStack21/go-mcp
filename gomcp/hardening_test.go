@@ -610,6 +610,7 @@ func TestDNSRebinding(t *testing.T) {
 		for origin, want := range map[string]int{
 			"http://evil.example": 403, "http://evil.example:8080": 403, "HTTP://evil.example": 403, "null": 403,
 			"http://localhost.evil.example": 403, "http://192.168.0.1": 403, "http://": 403,
+			"http://localhost@evil.example": 403, "evil.example": 403, "http:evil.example": 403, "garbage": 403,
 			"http://localhost:6274": 200, "http://127.0.0.1:1": 200, "http://[::1]:1": 200,
 			"https://mcp.example": 200, "chrome-extension://abc": 200,
 		} {
@@ -618,12 +619,6 @@ func TestDNSRebinding(t *testing.T) {
 			}
 		}
 	}
-	twice := httptest.NewRequest(http.MethodPost, "http://localhost/", nil)
-	twice = twice.WithContext(context.WithValue(t.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv6loopback}))
-	twice.Header["Origin"] = []string{"https://mcp.example", "http://evil.example"}
-	if !rebindableOriginOnLoopback(twice) {
-		t.Error("second Origin header ignored")
-	}
 	ui := serve(func(s *Server) { lax(s); s.SetAllowedOrigins([]string{"http://ui.example"}) })
 	if code, body := send(ui, "localhost", "Origin", "http://ui.example"); code != 200 {
 		t.Errorf("allowlisted http origin: %d %s", code, body)
@@ -631,6 +626,22 @@ func TestDNSRebinding(t *testing.T) {
 	token := serve(func(s *Server) { s.SetAuthToken("x") })
 	if code, body := send(token, "localhost", "Origin", "http://ui.example", "Authorization", "Bearer x"); code != 200 {
 		t.Errorf("http origin with a token: %d %s", code, body)
+	}
+
+	// Every Origin header counts, whichever comes first.
+	for name, h := range map[string]http.Handler{
+		"open": NewServer("a", "1").Handler(),
+		"origins": func() http.Handler {
+			s := NewServer("a", "1")
+			s.SetAllowedOrigins([]string{"https://ok"})
+			return s.Handler()
+		}(),
+	} {
+		for evil, want := range map[string]int{"": 200, "http://evil.example": 403} {
+			if w := post(t, h, `{"jsonrpc":"2.0","id":1,"method":"ping"}`, "Origin", "https://ok", "Origin", evil); w.Code != want {
+				t.Errorf("%s, second Origin %q: %d", name, evil, w.Code)
+			}
+		}
 	}
 
 	// The metadata document stays public.
@@ -644,7 +655,7 @@ func TestDNSRebinding(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// Elsewhere the public name is the right one.
+	// Elsewhere the public name may be the right one, so only Origin counts.
 	r = httptest.NewRequest(http.MethodPost, "http://mcp.example/", nil)
 	r.Header.Set("Origin", "http://mcp.example")
 	for addr, want := range map[net.Addr]bool{
@@ -654,9 +665,66 @@ func TestDNSRebinding(t *testing.T) {
 		&net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1")}: true,
 	} {
 		r := r.WithContext(context.WithValue(t.Context(), http.LocalAddrContextKey, addr))
-		if host, origin := foreignHostOnLoopback(r), rebindableOriginOnLoopback(r); host != want || origin != want {
+		if host, origin := foreignHostOnLoopback(r), rebindableOrigin(r); host != want || !origin {
 			t.Errorf("%v: %v, %v", addr, host, origin)
 		}
+	}
+}
+
+// The table in README.md, "What happens with neither".
+func TestDocumentedAccessTable(t *testing.T) {
+	origins := []string{"", "http://localhost:3000", "https://app.example.com", "http://app.example.com", "null"}
+	token := func(s *Server) { s.SetAuthToken("x") }
+	list := func(s *Server) { s.SetAllowedOrigins([]string{"https://app.example.com"}) }
+	accept := func(s *Server) { s.SetAuthFunc(func(*http.Request) bool { return true }) }
+	for _, row := range []struct {
+		name  string
+		setup []func(*Server)
+		authz string
+		want  [5]int
+	}{
+		{"nothing", nil, "", [5]int{200, 200, 200, 403, 403}},
+		{"allowlist", []func(*Server){list}, "", [5]int{200, 403, 200, 403, 403}},
+		{"token", []func(*Server){token}, "Bearer x", [5]int{200, 200, 200, 200, 200}},
+		{"token missing", []func(*Server){token}, "", [5]int{401, 401, 401, 401, 401}},
+		{"token wrong", []func(*Server){token}, "Bearer y", [5]int{401, 401, 401, 401, 401}},
+		{"token and allowlist", []func(*Server){token, list}, "Bearer x", [5]int{200, 403, 200, 403, 403}},
+		{"auth func", []func(*Server){accept}, "", [5]int{200, 200, 200, 403, 403}},
+	} {
+		srv := NewServer("a", "1")
+		for _, f := range row.setup {
+			f(srv)
+		}
+		ts := httptest.NewServer(srv.Handler())
+		for i, origin := range origins {
+			r, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+			r.Header.Set("Content-Type", "application/json")
+			for k, v := range map[string]string{"Origin": origin, "Authorization": row.authz} {
+				if v != "" {
+					r.Header.Set(k, v)
+				}
+			}
+			resp, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != row.want[i] {
+				t.Errorf("%s, Origin %q: %d, want %d", row.name, origin, resp.StatusCode, row.want[i])
+			}
+		}
+		// Preflights get no CORS headers, whatever is set.
+		r, _ := http.NewRequest(http.MethodOptions, ts.URL, nil)
+		r.Header.Set("Origin", "https://app.example.com")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if c := resp.StatusCode; c != 405 && c != 401 || resp.Header.Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("%s: preflight got %d %v", row.name, c, resp.Header)
+		}
+		ts.Close()
 	}
 }
 

@@ -142,7 +142,7 @@ func (s *Server) SetInstructions(text string) {
 // SetAuthToken requires HTTP transport clients to present this exact token
 // as `Authorization: Bearer <token>`. Requests without valid credentials
 // get 401 with a Bearer WWW-Authenticate challenge. Empty (default) allows
-// anonymous access, limited over loopback by Host and Origin checks (see
+// anonymous access, limited by Host and Origin checks (see
 // Handler).
 // Stdio transport is unaffected (trust comes from the
 // user launching the process).
@@ -194,10 +194,12 @@ func (s *Server) SetProtectedResourceMetadata(meta map[string]any) {
 // come from (DNS-rebinding and CSRF defense, per the 2025-11-25 spec
 // guidance). Requests with an Origin not on the list get 403. Requests
 // without an Origin header (non-browser clients) are always allowed.
-// List https origins, and never "null", which any page can produce.
+// This is not authentication. Entries must match exactly, without wildcards or
+// a trailing slash. List https origins, and never "null", which any page can
+// produce. No CORS headers are sent: wrap Handler for pages on other origins.
 // With an empty list (default) there is no allowlist. Unless a static token is
-// in use, a server reached over loopback then still refuses origins typical of
-// DNS rebinding and, without SetAuthFunc, foreign Hosts (see Handler).
+// in use, the server then still refuses origins typical of DNS rebinding and,
+// over loopback without SetAuthFunc, foreign Hosts (see Handler).
 func (s *Server) SetAllowedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
