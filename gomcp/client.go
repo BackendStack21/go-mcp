@@ -271,8 +271,13 @@ func (cc *clientCore) discover(ctx context.Context, info map[string]string) (*In
 			ServerInfo ServerInfo `json:"io.modelcontextprotocol/serverInfo"`
 		} `json:"_meta"`
 	}
-	if err := cc.send(ctx, ProtocolVersion20260728, info, "server/discover", map[string]any{}, nil, &res); err != nil {
+	var raw json.RawMessage
+	if err := cc.send(ctx, ProtocolVersion20260728, info, "server/discover", map[string]any{}, nil, &raw); err != nil {
 		return nil, err
+	}
+	budget := maxJSONValues
+	if err := decodeBounded(raw, &budget, &res); err != nil {
+		return nil, fmt.Errorf("decode result: %w", err)
 	}
 	if !containsString(res.SupportedVersions, ProtocolVersion20260728) {
 		return nil, fmt.Errorf("server does not support %s", ProtocolVersion20260728)
@@ -380,7 +385,7 @@ func (cc *clientCore) ListTools(ctx context.Context) ([]Tool, error) {
 	valid := tools[:0]
 	bindings := make(map[string][]paramHeader)
 	for _, t := range tools {
-		if t.paramHeaders, err = paramHeadersFromSchema(t.InputSchema); err != nil {
+		if t.paramHeaders, err = paramHeadersFromSchema(t.InputSchema, true); err != nil {
 			continue // the spec has clients drop tools with invalid annotations
 		}
 		if len(t.paramHeaders) > 0 {
@@ -1017,23 +1022,23 @@ func (c *StdioClient) abandon(id int64) {
 // takeNullID returns the channel of the call that an error without an id is
 // about, or nil if that is unknown or an abandoned one.
 //
-// With one request outstanding it is that one. Otherwise only a complaint
-// that a line was unreadable can be placed. We send valid JSON, so the line
-// must have been too large, which makes it the largest one outstanding: if
-// the error was for a smaller one, the largest has been, or will be, refused
-// as well.
+// JSON-RPC allows a null id only for a request that could not be read. Other
+// codes come from servers that wrongly answer notifications; blaming a call
+// for those would lose its real result. We send valid JSON, so an unreadable
+// line must have been too large, which makes it the largest one outstanding:
+// if the error was for a smaller one, the largest has been, or will be,
+// refused as well.
 func (c *StdioClient) takeNullID(errObj json.RawMessage) chan stdioReply {
 	var e struct {
 		Code float64 `json:"code"`
 	}
 	_ = json.Unmarshal(errObj, &e) // a malformed error has no usable code
-	unreadable := e.Code == ErrCodeInvalidRequest || e.Code == ErrCodeParse
+	if e.Code != ErrCodeInvalidRequest && e.Code != ErrCodeParse {
+		return nil
+	}
 
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	if !unreadable && len(c.pending)+len(c.abandoned) != 1 {
-		return nil
-	}
 	var largest int64
 	size := -1
 	for id, call := range c.pending {

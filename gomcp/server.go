@@ -208,7 +208,7 @@ func (s *Server) AddTool(tool Tool) {
 	tool.InputSchema = normalizeSchema(tool.InputSchema)
 	tool.OutputSchema = normalizeSchema(tool.OutputSchema)
 	var err error
-	if tool.paramHeaders, err = paramHeadersFromSchema(tool.InputSchema); err != nil {
+	if tool.paramHeaders, err = paramHeadersFromSchema(tool.InputSchema, false); err != nil {
 		fmt.Fprintf(os.Stderr, "gomcp: tool %q: %v\n", tool.Name, err)
 	}
 	s.mu.Lock()

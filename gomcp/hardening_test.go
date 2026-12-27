@@ -460,7 +460,7 @@ func TestParamHeadersFromSchema(t *testing.T) {
 		{`{"properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"A"}}}}`, "error"},
 		{`{"anyOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]}`, "error"},
 	} {
-		hs, err := paramHeadersFromSchema(json.RawMessage(tc.schema))
+		hs, err := paramHeadersFromSchema(json.RawMessage(tc.schema), true)
 		names := []string{}
 		for _, h := range hs {
 			names = append(names, h.name)
@@ -493,6 +493,30 @@ func TestInvalidAnnotationKeepsOthersEnforced(t *testing.T) {
 			append([]string{"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t"}, tc.params...)...)
 		if w.Code != tc.status {
 			t.Errorf("%v: %d %s", tc.params, w.Code, w.Body)
+		}
+	}
+}
+
+// A sound annotation stays enforced next to any number of bad ones, and next
+// to a misplaced copy of itself.
+func TestSoundAnnotationSurvivesBadOnes(t *testing.T) {
+	const region = `"region":{"type":"string","x-mcp-header":"Region"}`
+	bad := ""
+	for i := 0; i < 50; i++ {
+		bad += fmt.Sprintf(`,"p%d":{"type":"number","x-mcp-header":"P%d"}`, i, i)
+	}
+	for _, schema := range []string{
+		`{"properties":{` + region + bad + `}}`,
+		`{"properties":{` + region + `},"anyOf":[{"properties":{` + region + `}}]}`,
+	} {
+		srv := NewServer("a", "1")
+		srv.AddTool(okTool("t", json.RawMessage(schema)))
+		for header, want := range map[string]int{"us": 200, "eu": 400} {
+			w := post(t, srv.Handler(), modernReq("tools/call", `"name":"t","arguments":{"region":"us"}`),
+				"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t", "Mcp-Param-Region", header)
+			if w.Code != want {
+				t.Errorf("%.80s: %q got %d %s", schema, header, w.Code, w.Body)
+			}
 		}
 	}
 }
@@ -766,13 +790,13 @@ func TestParamHeaderLimits(t *testing.T) {
 		"deep": deep,
 		"wide": `{"properties":{` + wide.String()[1:] + `}}`,
 	} {
-		got, err := paramHeadersFromSchema(json.RawMessage(schema))
+		got, err := paramHeadersFromSchema(json.RawMessage(schema), true)
 		if err == nil || len(got) > maxParamHeaders {
 			t.Errorf("%s: %d bindings, %v", name, len(got), err)
 		}
 	}
 	// Depth alone is fine in a schema without annotations.
-	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1))); err != nil {
+	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1)), true); err != nil {
 		t.Error(err)
 	}
 }

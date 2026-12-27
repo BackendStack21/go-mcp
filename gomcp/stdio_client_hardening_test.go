@@ -234,13 +234,28 @@ func TestStdioOddErrorsReachCaller(t *testing.T) {
 		`{"id":1,"error":"boom"}`,
 		`{"id":1,"error":{"code":"E"}}`,
 		`{"id":1,"error":{"code":-32000.0,"message":"m"}}`,
-		`{"id":null,"error":{"code":-32000,"message":"too big"}}`,
-		`{"id":null,"error":"boom"}`,
+		`{"id":null,"error":{"code":-32600.0,"message":"too big"}}`,
 	} {
 		c := shellServer(t, `read a; echo '`+reply+`'; read b`)
 		if _, err := c.CallTool(shortCtx(t), "t", nil); err == nil || errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("%s: err = %v", reply, err)
 		}
+	}
+}
+
+// Some servers wrongly answer notifications. That must not be taken for the
+// answer to the call that happens to be waiting.
+func TestStdioAnsweredNotificationIsIgnored(t *testing.T) {
+	t.Parallel()
+	c := shellServer(t, `read a; read b
+echo '{"id":null,"error":{"code":-32601,"message":"no such notification"}}'
+echo '{"id":null,"result":null,"error":null}'
+echo '{"id":1,"result":{"content":[{"text":"mine"}]}}'; read c`)
+	if err := c.NotifyInitialized(shortCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := c.CallTool(shortCtx(t), "t", nil); err != nil || out != "mine" {
+		t.Errorf("CallTool = %q, %v", out, err)
 	}
 }
 
