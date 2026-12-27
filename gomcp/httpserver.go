@@ -35,6 +35,10 @@ import (
 // status 200. For older clients all errors are, except that a wrong or
 // unsupported version or a contradicting header is a 400.
 //
+// With no authentication and no allowed origins set, a request that arrives on
+// a loopback address gets 403 unless its Host is localhost or a loopback
+// address, so that web pages cannot reach the server by DNS rebinding.
+//
 // ListenAndServe and Serve time out slow clients. When mounting the Handler on
 // an http.Server of your own, set its ReadTimeout and WriteTimeout.
 //
@@ -108,6 +112,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Origin check first: a cross-site request never reaches dispatch.
 	if len(allowedOrigins) > 0 && r.Header.Get("Origin") != "" && !containsString(allowedOrigins, r.Header.Get("Origin")) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if authFunc == nil && authToken == "" && len(allowedOrigins) == 0 && foreignHostOnLoopback(r) {
+		http.Error(w, "host not allowed: use localhost or a loopback address, or configure authentication or allowed origins on the server", http.StatusForbidden)
 		return
 	}
 
@@ -203,6 +211,26 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusNotFound
 	}
 	writeRPC(w, r, code, resp)
+}
+
+// foreignHostOnLoopback reports whether a request that arrived on a loopback
+// address was meant for some other host. That is what DNS rebinding looks
+// like: a web page points its own domain at 127.0.0.1, and the browser then
+// lets it talk to a local server as if that were the page's own.
+func foreignHostOnLoopback(r *http.Request) bool {
+	local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	return ok && isLoopback(local.String()) && !isLoopback(r.Host)
+}
+
+// isLoopback reports whether host, with or without a port, is "localhost" or
+// a loopback IP address. It never consults DNS, which the attacker controls.
+func isLoopback(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 // writeRPC sends one JSON-RPC response as JSON, or as a single SSE event if

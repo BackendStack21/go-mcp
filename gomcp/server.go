@@ -186,7 +186,9 @@ func (s *Server) SetProtectedResourceMetadata(meta map[string]any) {
 // come from (DNS-rebinding and CSRF defense, per the 2025-11-25 spec
 // guidance). Requests with an Origin not on the list get 403. Requests
 // without an Origin header (non-browser clients) are always allowed.
-// An empty list (default) does no Origin checking.
+// An empty list (default) does no Origin checking; without authentication
+// either, a server reached over loopback then checks the Host header instead
+// (see Handler).
 func (s *Server) SetAllowedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -356,7 +356,9 @@ Optional HTTP-transport hardening:
 - **Bearer auth** — when a token is set, every request must carry `Authorization: Bearer <token>`; anything else gets `401` with a `WWW-Authenticate: Bearer` challenge. Comparison is constant-time (`crypto/subtle`). Pair with any external token issuer (OAuth resource server, API gateway, or a plain static key).
 - **Origin allowlist** — when set, browser requests with an `Origin` not on the list get `403` (DNS-rebinding / CSRF defense, per 2025-11-25 spec guidance). Non-browser clients (no `Origin` header) are unaffected.
 
-Both default to off; stdio is never affected — its trust model is the user launching the process.
+- **Host check** — with neither authentication nor an allowlist set, a request that arrives on a loopback address gets `403` unless its `Host` is `localhost` or a loopback IP. Otherwise any web page could reach a local server by DNS rebinding. It is always on in that case. If a reverse proxy on the same machine forwards the public `Host`, set a token or an allowlist, or have the proxy send `Host: localhost`. The check cannot protect an open server reached over a LAN address or a container port, so set a token there.
+
+The first two default to off; stdio is never affected — its trust model is the user launching the process.
 
 An empty token means *no authentication*, so check that the variable is actually set:
 

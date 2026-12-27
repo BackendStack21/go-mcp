@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -527,6 +529,85 @@ func TestSoundAnnotationIsEnforced(t *testing.T) {
 			if w.Code != want {
 				t.Errorf("%s: %q got %d %s", name, header, w.Code, w.Body)
 			}
+		}
+	}
+}
+
+// A web page can point its own domain at 127.0.0.1 and call an open local
+// server from the browser. Only the Host header gives it away.
+func TestDNSRebinding(t *testing.T) {
+	serve := func(configure func(*Server)) string {
+		srv := NewServer("a", "1")
+		srv.AddTool(okTool("t", nil))
+		configure(srv)
+		ts := httptest.NewServer(srv.Handler())
+		t.Cleanup(ts.Close)
+		return ts.URL
+	}
+	send := func(url, host string, headers ...string) (int, string) {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodPost, url, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Host = host
+		r.Header.Set("Content-Type", "application/json")
+		for i := 0; i < len(headers); i += 2 {
+			r.Header.Set(headers[i], headers[i+1])
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	open := serve(func(*Server) {})
+	for host, want := range map[string]int{
+		"localhost": 200, "localhost:8080": 200, "LocalHost:1": 200,
+		"127.0.0.1": 200, "127.0.0.1:8080": 200, "127.8.9.1": 200, "[::1]": 200, "[::1]:8080": 200,
+		"evil.example": 403, "evil.example:8080": 403, "localhost.evil.example": 403,
+		"127.0.0.1.evil.example": 403, "evil.example:127": 403, "192.168.0.1:8080": 403,
+		"0.0.0.0:8080": 403, "[2001:db8::1]:80": 403,
+	} {
+		code, body := send(open, host, "Origin", "http://"+host)
+		if code != want || (code == 200) != strings.Contains(body, `"ok"`) {
+			t.Errorf("Host %s: %d %s, want %d", host, code, body, want)
+		}
+	}
+
+	// Authentication or an allowlist stops the attack by itself, and lets a
+	// local reverse proxy pass the public name on.
+	const public = "mcp.example"
+	for name, tc := range map[string]struct {
+		configure func(*Server)
+		headers   []string
+	}{
+		"token":     {func(s *Server) { s.SetAuthToken("x") }, []string{"Authorization", "Bearer x"}},
+		"auth func": {func(s *Server) { s.SetAuthFunc(func(r *http.Request) bool { return r.Header.Get("K") == "x" }) }, []string{"K", "x"}},
+		"origins":   {func(s *Server) { s.SetAllowedOrigins([]string{"https://mcp.example"}) }, []string{"Origin", "https://mcp.example"}},
+	} {
+		url := serve(tc.configure)
+		if code, body := send(url, public, tc.headers...); code != 200 {
+			t.Errorf("%s: %d %s", name, code, body)
+		}
+		if code, _ := send(url, "evil.example", "Origin", "http://evil.example"); code == 200 {
+			t.Errorf("%s: rebinding got through", name)
+		}
+	}
+
+	// Elsewhere the public name is the right one.
+	r := httptest.NewRequest(http.MethodPost, "http://mcp.example/", nil)
+	for addr, want := range map[net.Addr]bool{
+		&net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 80}: false,
+		&net.UnixAddr{Name: "/run/mcp.sock", Net: "unix"}: false,
+		&net.TCPAddr{IP: net.IPv6loopback, Port: 80}:      true,
+		&net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1")}: true,
+	} {
+		if got := foreignHostOnLoopback(r.WithContext(context.WithValue(t.Context(), http.LocalAddrContextKey, addr))); got != want {
+			t.Errorf("%v: %v", addr, got)
 		}
 	}
 }
