@@ -572,9 +572,11 @@ func TestDNSRebinding(t *testing.T) {
 		"127.0.0.1.evil.example": 403, "evil.example:127": 403, "192.168.0.1:8080": 403,
 		"0.0.0.0:8080": 403, "[2001:db8::1]:80": 403,
 	} {
-		code, body := send(open, host, "Origin", "http://"+host)
-		if code != want || (code == 200) != strings.Contains(body, `"ok"`) {
-			t.Errorf("Host %s: %d %s, want %d", host, code, body, want)
+		for _, headers := range [][]string{nil, {"Origin", "http://" + host}} {
+			code, body := send(open, host, headers...)
+			if code != want || (code == 200) != strings.Contains(body, `"ok"`) {
+				t.Errorf("Host %s, %v: %d %s, want %d", host, headers, code, body, want)
+			}
 		}
 	}
 
@@ -598,8 +600,19 @@ func TestDNSRebinding(t *testing.T) {
 		}
 	}
 
+	// The metadata document stays public.
+	r, _ := http.NewRequest(http.MethodGet, serve(func(s *Server) {
+		s.SetProtectedResourceMetadata(map[string]any{"resource": "r"})
+	})+"/.well-known/oauth-protected-resource", nil)
+	r.Host = public
+	if resp, err := http.DefaultClient.Do(r); err != nil || resp.StatusCode != 200 {
+		t.Errorf("metadata: %v, %v", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+
 	// Elsewhere the public name is the right one.
-	r := httptest.NewRequest(http.MethodPost, "http://mcp.example/", nil)
+	r = httptest.NewRequest(http.MethodPost, "http://mcp.example/", nil)
 	for addr, want := range map[net.Addr]bool{
 		&net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 80}: false,
 		&net.UnixAddr{Name: "/run/mcp.sock", Net: "unix"}: false,

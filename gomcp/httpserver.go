@@ -37,7 +37,9 @@ import (
 //
 // With no authentication and no allowed origins set, a request that arrives on
 // a loopback address gets 403 unless its Host is localhost or a loopback
-// address, so that web pages cannot reach the server by DNS rebinding.
+// address, so that web pages cannot reach it by DNS rebinding. That does not
+// protect an open server reached over any other address, such as a LAN one or
+// a published container port, or through a proxy that rewrites Host.
 //
 // ListenAndServe and Serve time out slow clients. When mounting the Handler on
 // an http.Server of your own, set its ReadTimeout and WriteTimeout.
