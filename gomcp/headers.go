@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -103,18 +104,19 @@ func paramHeadersFromSchema(schema any, untrusted bool) ([]paramHeader, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.Contains(string(b), schemaHeaderKey) {
-		return nil, nil
-	}
 	var root any
 	if err := json.Unmarshal(b, &root); err != nil {
+		return nil, err
+	}
+	// Search a fresh encoding: a raw schema may spell the key with escapes.
+	if b, err = json.Marshal(root); err != nil || !strings.Contains(string(b), schemaHeaderKey) {
 		return nil, err
 	}
 	w := schemaWalker{limited: untrusted}
 	w.walk(root, nil, true)
 
 	// One binding per header. A sound annotation wins over misplaced copies
-	// of it, but two sound ones contradict each other.
+	// for the same argument, but two arguments cannot share a header.
 	sort.SliceStable(w.found, func(i, j int) bool {
 		a, b := w.found[i], w.found[j]
 		if an, bn := strings.ToLower(a.name), strings.ToLower(b.name); an != bn {
@@ -127,7 +129,7 @@ func paramHeadersFromSchema(schema any, untrusted bool) ([]paramHeader, error) {
 		last := len(out) - 1
 		if last < 0 || !strings.EqualFold(out[last].name, h.name) {
 			out = append(out, h)
-		} else if !h.uncheckable {
+		} else if !h.uncheckable || !slices.Equal(out[last].path, h.path) {
 			out[last].uncheckable = true
 			w.fail("duplicate %s %q", schemaHeaderKey, h.name)
 		}
@@ -137,13 +139,17 @@ func paramHeadersFromSchema(schema any, untrusted bool) ([]paramHeader, error) {
 
 // schemaWalker gathers annotations from a decoded JSON Schema.
 type schemaWalker struct {
-	limited bool // stop at the max* limits
+	limited bool // give up at the max* limits
 	found   []paramHeader
 	errs    []error
 }
 
+// fail records a problem. The first few are enough, and keeping them all
+// would let a large schema produce far larger errors.
 func (w *schemaWalker) fail(format string, args ...any) {
-	w.errs = append(w.errs, fmt.Errorf(format, args...))
+	if len(w.errs) < maxSchemaErrors {
+		w.errs = append(w.errs, fmt.Errorf(format, args...))
+	}
 }
 
 // walk visits a schema node. reachable is true only along a chain of
@@ -165,7 +171,7 @@ func (w *schemaWalker) walk(node any, path []string, reachable bool) {
 	if raw, ok := schema[schemaHeaderKey]; ok {
 		name, _ := raw.(string)
 		typ, _ := schema["type"].(string)
-		before := len(w.errs)
+		sound := false
 		switch {
 		case w.limited && len(w.found) >= maxParamHeaders:
 			w.fail("more than %d %s annotations", maxParamHeaders, schemaHeaderKey)
@@ -176,9 +182,11 @@ func (w *schemaWalker) walk(node any, path []string, reachable bool) {
 			w.fail("property %q: invalid %s name %q", strings.Join(path, "."), schemaHeaderKey, name)
 		case typ != "string" && typ != "integer" && typ != "boolean":
 			w.fail("property %q: %s requires type string, integer, or boolean", strings.Join(path, "."), schemaHeaderKey)
+		default:
+			sound = true
 		}
 		if isHeaderToken(name) {
-			w.found = append(w.found, paramHeader{path: path, name: name, integer: typ == "integer", uncheckable: len(w.errs) > before})
+			w.found = append(w.found, paramHeader{path: path, name: name, integer: typ == "integer", uncheckable: !sound})
 		}
 	}
 	for key, v := range schema {
@@ -187,11 +195,18 @@ func (w *schemaWalker) walk(node any, path []string, reachable bool) {
 			continue // data, not schemas
 		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
 			subs, _ := v.(map[string]any)
-			if w.limited && len(path) >= maxHeaderDepth && len(subs) > 0 {
+			tooDeep := len(path) >= maxHeaderDepth && len(subs) > 0
+			if tooDeep {
 				w.fail("properties nested more than %d deep in a schema that uses %s", maxHeaderDepth, schemaHeaderKey)
-				return
+				if w.limited {
+					return
+				}
 			}
 			for name, sub := range subs {
+				if tooDeep { // the path stops growing, so nothing below is sound
+					w.walk(sub, path, false)
+					continue
+				}
 				subPath := append(append([]string(nil), path...), name)
 				w.walk(sub, subPath, reachable && key == "properties")
 			}

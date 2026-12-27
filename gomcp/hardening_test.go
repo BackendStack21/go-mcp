@@ -521,6 +521,20 @@ func TestSoundAnnotationSurvivesBadOnes(t *testing.T) {
 	}
 }
 
+// The key means the same however it is spelled, and an invalid claim by a
+// different argument still makes the header ambiguous.
+func TestAnnotationVariants(t *testing.T) {
+	got, err := paramHeadersFromSchema(json.RawMessage(`{"properties":{"r":{"type":"string","x\u002dmcp-header":"R"}}}`), false)
+	if err != nil || len(got) != 1 {
+		t.Errorf("escaped key: %+v, %v", got, err)
+	}
+	got, err = paramHeadersFromSchema(json.RawMessage(`{"properties":{
+		"account":{"type":"string","x-mcp-header":"Tenant"},"tenant":{"type":["string","null"],"x-mcp-header":"Tenant"}}}`), false)
+	if err == nil || len(got) != 1 || !got[0].uncheckable {
+		t.Errorf("two claims: %+v, %v", got, err)
+	}
+}
+
 // Two arguments cannot share a header. The tool stays callable, but only
 // without the header, which a gateway might have trusted.
 func TestDuplicateAnnotations(t *testing.T) {
@@ -794,6 +808,16 @@ func TestParamHeaderLimits(t *testing.T) {
 		if err == nil || len(got) > maxParamHeaders {
 			t.Errorf("%s: %d bindings, %v", name, len(got), err)
 		}
+	}
+	// A server binds what it can of its own schemas, but at bounded cost.
+	got, err := paramHeadersFromSchema(json.RawMessage(`{"properties":{`+wide.String()[1:]+`}}`), false)
+	if err != nil || len(got) != 100_000 {
+		t.Errorf("own schema: %d bindings, %v", len(got), err)
+	}
+	many := strings.ReplaceAll(wide.String()[1:], "string", "number")
+	got, err = paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, `"p":`+leaf, many, 1)), false)
+	if err == nil || len(err.Error()) > 10_000 || len(got) != 100_000 || !got[0].uncheckable || len(got[0].path) > maxHeaderDepth {
+		t.Errorf("deep and wide: %d bindings, %.200v", len(got), err)
 	}
 	// Depth alone is fine in a schema without annotations.
 	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1)), true); err != nil {
