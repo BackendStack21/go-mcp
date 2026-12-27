@@ -390,7 +390,7 @@ func FuzzParamHeadersFromSchema(f *testing.F) {
 		if !json.Valid(schema) {
 			t.Skip()
 		}
-		bindings, err := paramHeadersFromSchema(json.RawMessage(schema), true)
+		bindings, err := paramHeadersFromSchema(json.RawMessage(schema))
 		if len(bindings) > maxParamHeaders {
 			t.Fatalf("%d bindings", len(bindings))
 		}

@@ -1,13 +1,13 @@
 package gomcp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,11 +31,10 @@ const (
 	schemaHeaderKey = "x-mcp-header"
 	maxSafeInteger  = 1<<53 - 1
 
-	// Clients walk schemas supplied by servers they need not trust. These
-	// limits keep the cost proportional to the schema's size.
+	// Schemas may come from servers we need not trust. These limits keep the
+	// cost of walking one proportional to its size.
 	maxHeaderDepth  = 64
 	maxParamHeaders = 256
-	maxSchemaErrors = 8
 )
 
 // nameParam is the param that Mcp-Name mirrors for method ("" for none).
@@ -85,109 +84,75 @@ type paramHeader struct {
 	path    []string // property names from the arguments root
 	name    string
 	integer bool
-	// uncheckable marks a header whose annotation is invalid, or which several
-	// arguments claim. A request must not carry it, since a gateway might
-	// trust what this server cannot verify.
-	uncheckable bool
 }
 
 // errUnsendable reports an argument with no header form.
 var errUnsendable = errors.New("must be a string, a boolean, or an integer within ±(2^53-1), because the tool sends it in a header")
 
 // paramHeadersFromSchema collects the x-mcp-header annotations of an input
-// schema, one binding per header. An invalid annotation is an error: the spec
-// has clients refuse such a tool, since the header could not be relied on.
-// The bindings are returned regardless, so one typo does not disarm a
-// server's other checks. An untrusted schema is subject to limits.
-func paramHeadersFromSchema(schema any, untrusted bool) ([]paramHeader, error) {
+// schema. One invalid annotation is an error for the whole tool: the spec has
+// clients refuse it, since its headers could not be relied on.
+func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 	b, err := json.Marshal(schema)
 	if err != nil {
 		return nil, err
 	}
 	var root any
-	if err := json.Unmarshal(b, &root); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber() // a number too big for float64 is none of our business
+	if err := dec.Decode(&root); err != nil {
 		return nil, err
 	}
 	// Search a fresh encoding: a raw schema may spell the key with escapes.
-	if b, err = json.Marshal(root); err != nil || !strings.Contains(string(b), schemaHeaderKey) {
+	if b, err = json.Marshal(root); err != nil || !bytes.Contains(b, []byte(schemaHeaderKey)) {
 		return nil, err
 	}
-	w := schemaWalker{limited: untrusted}
-	w.walk(root, nil, true)
-
-	// One binding per header. A sound annotation wins over misplaced copies
-	// for the same argument, but two arguments cannot share a header.
-	sort.SliceStable(w.found, func(i, j int) bool {
-		a, b := w.found[i], w.found[j]
-		if an, bn := strings.ToLower(a.name), strings.ToLower(b.name); an != bn {
-			return an < bn
-		}
-		return !a.uncheckable && b.uncheckable
-	})
 	var out []paramHeader
-	for _, h := range w.found {
-		last := len(out) - 1
-		if last < 0 || !strings.EqualFold(out[last].name, h.name) {
-			out = append(out, h)
-		} else if !h.uncheckable || !slices.Equal(out[last].path, h.path) {
-			out[last].uncheckable = true
-			w.fail("duplicate %s %q", schemaHeaderKey, h.name)
+	if err := walkSchema(root, nil, true, &out); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(out))
+	for _, h := range out {
+		name := strings.ToLower(h.name)
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate %s %q", schemaHeaderKey, clip(h.name))
 		}
+		seen[name] = true
 	}
-	return out, errors.Join(w.errs...)
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out, nil
 }
 
-// schemaWalker gathers annotations from a decoded JSON Schema.
-type schemaWalker struct {
-	limited bool // give up at the max* limits
-	found   []paramHeader
-	errs    []error
-}
-
-// fail records a problem. The first few are enough, and keeping them all
-// would let a large schema produce far larger errors.
-func (w *schemaWalker) fail(format string, args ...any) {
-	if len(w.errs) < maxSchemaErrors {
-		w.errs = append(w.errs, fmt.Errorf(format, args...))
-	}
-}
-
-// walk visits a schema node. reachable is true only along a chain of
+// walkSchema visits a schema node. reachable is true only along a chain of
 // "properties" keywords from the root, the one place annotations may appear.
-func (w *schemaWalker) walk(node any, path []string, reachable bool) {
-	if w.limited && len(w.errs) >= maxSchemaErrors {
-		return
-	}
+func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) error {
 	if list, ok := node.([]any); ok {
 		for _, n := range list {
-			w.walk(n, path, false)
+			if err := walkSchema(n, path, false, out); err != nil {
+				return err
+			}
 		}
-		return
+		return nil
 	}
 	schema, ok := node.(map[string]any)
 	if !ok {
-		return
+		return nil
 	}
 	if raw, ok := schema[schemaHeaderKey]; ok {
 		name, _ := raw.(string)
 		typ, _ := schema["type"].(string)
-		sound := false
+		prop := clip(strings.Join(path, "."))
 		switch {
-		case w.limited && len(w.found) >= maxParamHeaders:
-			w.fail("more than %d %s annotations", maxParamHeaders, schemaHeaderKey)
-			return
 		case !reachable || len(path) == 0:
-			w.fail("%s is only allowed on properties reachable through \"properties\" alone", schemaHeaderKey)
+			return fmt.Errorf("%s is only allowed on properties reachable through \"properties\" alone", schemaHeaderKey)
 		case !isHeaderToken(name):
-			w.fail("property %q: invalid %s name %q", strings.Join(path, "."), schemaHeaderKey, name)
+			return fmt.Errorf("property %q: invalid %s name %q", prop, schemaHeaderKey, clip(name))
 		case typ != "string" && typ != "integer" && typ != "boolean":
-			w.fail("property %q: %s requires type string, integer, or boolean", strings.Join(path, "."), schemaHeaderKey)
-		default:
-			sound = true
+			return fmt.Errorf("property %q: %s requires type string, integer, or boolean", prop, schemaHeaderKey)
+		case len(*out) >= maxParamHeaders:
+			return fmt.Errorf("more than %d %s annotations", maxParamHeaders, schemaHeaderKey)
 		}
-		if isHeaderToken(name) {
-			w.found = append(w.found, paramHeader{path: path, name: name, integer: typ == "integer", uncheckable: !sound})
-		}
+		*out = append(*out, paramHeader{path: path, name: name, integer: typ == "integer"})
 	}
 	for key, v := range schema {
 		switch key {
@@ -195,25 +160,22 @@ func (w *schemaWalker) walk(node any, path []string, reachable bool) {
 			continue // data, not schemas
 		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
 			subs, _ := v.(map[string]any)
-			tooDeep := len(path) >= maxHeaderDepth && len(subs) > 0
-			if tooDeep {
-				w.fail("properties nested more than %d deep in a schema that uses %s", maxHeaderDepth, schemaHeaderKey)
-				if w.limited {
-					return
-				}
+			if len(path) >= maxHeaderDepth && len(subs) > 0 {
+				return fmt.Errorf("properties nested more than %d deep in a schema that uses %s", maxHeaderDepth, schemaHeaderKey)
 			}
 			for name, sub := range subs {
-				if tooDeep { // the path stops growing, so nothing below is sound
-					w.walk(sub, path, false)
-					continue
-				}
 				subPath := append(append([]string(nil), path...), name)
-				w.walk(sub, subPath, reachable && key == "properties")
+				if err := walkSchema(sub, subPath, reachable && key == "properties", out); err != nil {
+					return err
+				}
 			}
 		default:
-			w.walk(v, path, false)
+			if err := walkSchema(v, path, false, out); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 // isHeaderToken reports whether s is an RFC 9110 token (1*tchar).
@@ -352,8 +314,19 @@ func (s *Server) acceptsVersionHeader(v string) bool {
 
 func (s *Server) checkParamHeaders(h http.Header, tool string, req *request, required bool) error {
 	s.mu.RLock()
-	bindings := s.tools[tool].paramHeaders
+	bindings, invalid := s.tools[tool].paramHeaders, s.tools[tool].paramHeadersErr
 	s.mu.RUnlock()
+	if invalid != nil {
+		// Fail closed: a gateway may trust headers we have no way to check.
+		mirrors := required
+		for name := range h {
+			mirrors = mirrors || strings.HasPrefix(name, headerParamPrefix)
+		}
+		if mirrors {
+			return fmt.Errorf("the tool's %s annotations are invalid: %w", schemaHeaderKey, invalid)
+		}
+		return nil
+	}
 	if len(bindings) == 0 {
 		return nil
 	}
@@ -363,11 +336,8 @@ func (s *Server) checkParamHeaders(h http.Header, tool string, req *request, req
 	}
 	for _, b := range bindings {
 		arg := b.lookup(args)
-		if arg == nil || b.uncheckable {
+		if arg == nil {
 			if len(h.Values(headerParamPrefix+b.name)) > 0 {
-				if b.uncheckable {
-					return fmt.Errorf("%s has an invalid annotation and cannot be checked", headerParamPrefix+b.name)
-				}
 				return fmt.Errorf("unexpected %s for an absent argument", headerParamPrefix+b.name)
 			}
 			continue

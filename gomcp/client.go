@@ -385,7 +385,7 @@ func (cc *clientCore) ListTools(ctx context.Context) ([]Tool, error) {
 	valid := tools[:0]
 	bindings := make(map[string][]paramHeader)
 	for _, t := range tools {
-		if t.paramHeaders, err = paramHeadersFromSchema(t.InputSchema, true); err != nil {
+		if t.paramHeaders, err = paramHeadersFromSchema(t.InputSchema); err != nil {
 			continue // the spec has clients drop tools with invalid annotations
 		}
 		if len(t.paramHeaders) > 0 {

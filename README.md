@@ -259,7 +259,7 @@ type ToolHandler func(ctx context.Context, args map[string]any) (string, error)
 
 - **Arguments are checked first.** With a `gomcp.InputSchema`, missing `Required` arguments and values of the wrong primitive type are answered as a tool error (`isError: true`) without running the handler. Only `Required` and top-level types are checked: not nested objects. Any other schema value is advertised as is and left to your handler to enforce.
 - **Structured output.** With an `OutputSchema` set, a handler that returns JSON also gets it emitted as `structuredContent` (for clients older than 2026-07-28, only if it is an object).
-- **Header mirroring.** `Property{Type: "string", Header: "Region"}` (`x-mcp-header`) makes 2026-07-28 HTTP clients repeat that argument as `Mcp-Param-Region`, so a gateway can route on it. The server rejects requests where the two disagree.
+- **Header mirroring.** `Property{Type: "string", Header: "Region"}` (`x-mcp-header`) makes 2026-07-28 HTTP clients repeat that argument as `Mcp-Param-Region`, so a gateway can route on it. The server rejects requests where the two disagree. A tool with an invalid annotation (a duplicate name, or a type other than string, integer, or boolean) is logged and refused over 2026-07-28 HTTP.
 
 ### `srv.AddResource(res Resource)`
 

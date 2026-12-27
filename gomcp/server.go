@@ -198,18 +198,17 @@ func (s *Server) SetAllowedOrigins(origins []string) {
 // with request handling.
 //
 // A nil InputSchema is advertised as "an object with no declared properties".
-// Invalid x-mcp-header annotations are reported on stderr. Conforming HTTP
-// clients will refuse such a tool, and requests that do carry the header in
-// question are rejected.
+// An invalid x-mcp-header annotation is reported on stderr and makes the tool
+// unavailable to 2026-07-28 HTTP clients, which must refuse it themselves.
 func (s *Server) AddTool(tool Tool) {
 	if tool.InputSchema == nil {
 		tool.InputSchema = InputSchema{}
 	}
 	tool.InputSchema = normalizeSchema(tool.InputSchema)
 	tool.OutputSchema = normalizeSchema(tool.OutputSchema)
-	var err error
-	if tool.paramHeaders, err = paramHeadersFromSchema(tool.InputSchema, false); err != nil {
-		fmt.Fprintf(os.Stderr, "gomcp: tool %q: %v\n", tool.Name, err)
+	tool.paramHeaders, tool.paramHeadersErr = paramHeadersFromSchema(tool.InputSchema)
+	if tool.paramHeadersErr != nil {
+		fmt.Fprintf(os.Stderr, "gomcp: tool %q: %v\n", tool.Name, tool.paramHeadersErr)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

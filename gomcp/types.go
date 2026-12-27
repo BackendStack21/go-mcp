@@ -169,7 +169,8 @@ type Property struct {
 	// Header mirrors this argument into the Mcp-Param-<Header> HTTP request
 	// header (2026-07-28, SEP-2243) so gateways can route on it without
 	// parsing the body. Only string, integer, and boolean properties may
-	// carry it, and the name must be unique within the tool.
+	// carry it, and the name must be unique within the tool. A violation
+	// makes the tool unavailable to 2026-07-28 HTTP clients.
 	Header string `json:"x-mcp-header,omitempty"`
 }
 
@@ -288,8 +289,10 @@ type Tool struct {
 	// inherit; a negative value disables the timeout for this tool.
 	Timeout time.Duration `json:"-"`
 
-	// paramHeaders are the x-mcp-header bindings found in InputSchema.
-	paramHeaders []paramHeader
+	// paramHeaders are the x-mcp-header bindings found in InputSchema, unless
+	// paramHeadersErr says why they are unusable.
+	paramHeaders    []paramHeader
+	paramHeadersErr error
 }
 
 // Resource defines a readable resource registered with the MCP server.

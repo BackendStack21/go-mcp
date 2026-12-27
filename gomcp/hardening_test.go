@@ -460,7 +460,7 @@ func TestParamHeadersFromSchema(t *testing.T) {
 		{`{"properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"A"}}}}`, "error"},
 		{`{"anyOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]}`, "error"},
 	} {
-		hs, err := paramHeadersFromSchema(json.RawMessage(tc.schema), true)
+		hs, err := paramHeadersFromSchema(json.RawMessage(tc.schema))
 		names := []string{}
 		for _, h := range hs {
 			names = append(names, h.name)
@@ -475,39 +475,47 @@ func TestParamHeadersFromSchema(t *testing.T) {
 	}
 }
 
-// One bad annotation must not switch off the tool's valid ones, and its own
-// header, which cannot be checked, must not be sent.
-func TestInvalidAnnotationKeepsOthersEnforced(t *testing.T) {
-	srv := NewServer("a", "1")
-	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{
-		"region": {Type: "string", Header: "Region"}, "amount": {Type: "number", Header: "Amount"}}}))
-	for _, tc := range []struct {
-		status int
-		params []string
-	}{
-		{200, []string{"Mcp-Param-Region", "us"}},
-		{400, []string{"Mcp-Param-Region", "eu"}},
-		{400, []string{"Mcp-Param-Region", "us", "Mcp-Param-Amount", "1"}},
+// An invalid annotation, wherever it is, makes the tool unavailable where
+// headers count, rather than leaving some of them unchecked.
+func TestInvalidAnnotationFailsClosed(t *testing.T) {
+	const region = `"region":{"type":"string","x-mcp-header":"Region"}`
+	for name, schema := range map[string]string{
+		"type":       `{"properties":{` + region + `,"n":{"type":"number","x-mcp-header":"N"}}}`,
+		"duplicate":  `{"properties":{` + region + `,"b":{"type":"string","x-mcp-header":"region"}}}`,
+		"anyOf":      `{"properties":{` + region + `},"anyOf":[{"properties":{` + region + `}}]}`,
+		"$defs":      `{"properties":{` + region + `},"$defs":{"C":{"properties":{` + region + `}}}}`,
+		"child":      `{"properties":{` + region + `},"additionalProperties":{"properties":{` + region + `}}}`,
+		"too deep":   strings.Repeat(`{"properties":{"p":`, 70) + `{"properties":{` + region + `}}` + strings.Repeat(`}}`, 70),
+		"escaped":    `{"properties":{"r":{"type":"number","x\u002dmcp-header":"R"}}}`,
+		"root":       `{"x-mcp-header":"R"}`,
+		"bad header": `{"properties":{"r":{"type":"string","x-mcp-header":"a b"}}}`,
 	} {
-		w := post(t, srv.Handler(), modernReq("tools/call", `"name":"t","arguments":{"region":"us","amount":1000000}`),
-			append([]string{"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t"}, tc.params...)...)
-		if w.Code != tc.status {
-			t.Errorf("%v: %d %s", tc.params, w.Code, w.Body)
+		srv := NewServer("a", "1")
+		srv.AddTool(okTool("t", json.RawMessage(schema)))
+		modern := []string{"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t"}
+		const legacy = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{"region":"us"}}}`
+		for _, tc := range []struct {
+			body    string
+			headers []string
+			status  int
+		}{
+			{modernReq("tools/call", `"name":"t","arguments":{"region":"us"}`), modern, 400},
+			{modernReq("tools/call", `"name":"t","arguments":{"region":"us"}`), append(modern[:6:6], "Mcp-Param-Region", "us"), 400},
+			{legacy, []string{"Mcp-Param-Region", "us"}, 400},
+			{legacy, nil, 200},
+		} {
+			if w := post(t, srv.Handler(), tc.body, tc.headers...); w.Code != tc.status {
+				t.Errorf("%s: %v got %d %s", name, tc.headers, w.Code, w.Body)
+			}
 		}
 	}
 }
 
-// A sound annotation stays enforced next to any number of bad ones, and next
-// to a misplaced copy of itself.
-func TestSoundAnnotationSurvivesBadOnes(t *testing.T) {
-	const region = `"region":{"type":"string","x-mcp-header":"Region"}`
-	bad := ""
-	for i := 0; i < 50; i++ {
-		bad += fmt.Sprintf(`,"p%d":{"type":"number","x-mcp-header":"P%d"}`, i, i)
-	}
-	for _, schema := range []string{
-		`{"properties":{` + region + bad + `}}`,
-		`{"properties":{` + region + `},"anyOf":[{"properties":{` + region + `}}]}`,
+// Nothing else about a schema may switch the checks off.
+func TestSoundAnnotationIsEnforced(t *testing.T) {
+	for name, schema := range map[string]string{
+		"escaped key": `{"properties":{"region":{"type":"string","x\u002dmcp-header":"Region"}}}`,
+		"huge number": `{"properties":{"region":{"type":"string","x-mcp-header":"Region"},"n":{"maximum":1e400}}}`,
 	} {
 		srv := NewServer("a", "1")
 		srv.AddTool(okTool("t", json.RawMessage(schema)))
@@ -515,40 +523,8 @@ func TestSoundAnnotationSurvivesBadOnes(t *testing.T) {
 			w := post(t, srv.Handler(), modernReq("tools/call", `"name":"t","arguments":{"region":"us"}`),
 				"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t", "Mcp-Param-Region", header)
 			if w.Code != want {
-				t.Errorf("%.80s: %q got %d %s", schema, header, w.Code, w.Body)
+				t.Errorf("%s: %q got %d %s", name, header, w.Code, w.Body)
 			}
-		}
-	}
-}
-
-// The key means the same however it is spelled, and an invalid claim by a
-// different argument still makes the header ambiguous.
-func TestAnnotationVariants(t *testing.T) {
-	got, err := paramHeadersFromSchema(json.RawMessage(`{"properties":{"r":{"type":"string","x\u002dmcp-header":"R"}}}`), false)
-	if err != nil || len(got) != 1 {
-		t.Errorf("escaped key: %+v, %v", got, err)
-	}
-	got, err = paramHeadersFromSchema(json.RawMessage(`{"properties":{
-		"account":{"type":"string","x-mcp-header":"Tenant"},"tenant":{"type":["string","null"],"x-mcp-header":"Tenant"}}}`), false)
-	if err == nil || len(got) != 1 || !got[0].uncheckable {
-		t.Errorf("two claims: %+v, %v", got, err)
-	}
-}
-
-// Two arguments cannot share a header. The tool stays callable, but only
-// without the header, which a gateway might have trusted.
-func TestDuplicateAnnotations(t *testing.T) {
-	srv := NewServer("d", "1")
-	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{
-		"a": {Type: "string", Header: "R"}, "b": {Type: "string", Header: "r"}}}))
-	headers := []string{"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t"}
-	for _, args := range []string{`{"a":"1","b":"2"}`, `{"a":"1"}`, `{"a":"1","b":"1"}`} {
-		body := modernReq("tools/call", `"name":"t","arguments":`+args)
-		if w := post(t, srv.Handler(), body, headers...); w.Code != 200 {
-			t.Errorf("%s without the header: %d %s", args, w.Code, w.Body)
-		}
-		if w := post(t, srv.Handler(), body, append(headers[:6:6], "Mcp-Param-R", "1")...); w.Code != 400 {
-			t.Errorf("%s with the header: %d %s", args, w.Code, w.Body)
 		}
 	}
 }
@@ -804,23 +780,13 @@ func TestParamHeaderLimits(t *testing.T) {
 		"deep": deep,
 		"wide": `{"properties":{` + wide.String()[1:] + `}}`,
 	} {
-		got, err := paramHeadersFromSchema(json.RawMessage(schema), true)
+		got, err := paramHeadersFromSchema(json.RawMessage(schema))
 		if err == nil || len(got) > maxParamHeaders {
 			t.Errorf("%s: %d bindings, %v", name, len(got), err)
 		}
 	}
-	// A server binds what it can of its own schemas, but at bounded cost.
-	got, err := paramHeadersFromSchema(json.RawMessage(`{"properties":{`+wide.String()[1:]+`}}`), false)
-	if err != nil || len(got) != 100_000 {
-		t.Errorf("own schema: %d bindings, %v", len(got), err)
-	}
-	many := strings.ReplaceAll(wide.String()[1:], "string", "number")
-	got, err = paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, `"p":`+leaf, many, 1)), false)
-	if err == nil || len(err.Error()) > 10_000 || len(got) != 100_000 || !got[0].uncheckable || len(got[0].path) > maxHeaderDepth {
-		t.Errorf("deep and wide: %d bindings, %.200v", len(got), err)
-	}
 	// Depth alone is fine in a schema without annotations.
-	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1)), true); err != nil {
+	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1))); err != nil {
 		t.Error(err)
 	}
 }
