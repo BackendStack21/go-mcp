@@ -600,6 +600,39 @@ func TestDNSRebinding(t *testing.T) {
 		}
 	}
 
+	// A proxy may hide the foreign Host, and an auth func may trust whatever
+	// comes from this machine. The Origin still gives a page away.
+	lax := func(s *Server) { s.SetAuthFunc(func(*http.Request) bool { return true }) }
+	for name, url := range map[string]string{
+		"open": open, "auth func": serve(lax),
+		"auth func over token": serve(func(s *Server) { lax(s); s.SetAuthToken("x") }), // the func wins
+	} {
+		for origin, want := range map[string]int{
+			"http://evil.example": 403, "http://evil.example:8080": 403, "HTTP://evil.example": 403, "null": 403,
+			"http://localhost.evil.example": 403, "http://192.168.0.1": 403, "http://": 403,
+			"http://localhost:6274": 200, "http://127.0.0.1:1": 200, "http://[::1]:1": 200,
+			"https://mcp.example": 200, "chrome-extension://abc": 200,
+		} {
+			if code, body := send(url, "localhost", "Origin", origin); code != want {
+				t.Errorf("%s, Origin %s: %d %s, want %d", name, origin, code, body, want)
+			}
+		}
+	}
+	twice := httptest.NewRequest(http.MethodPost, "http://localhost/", nil)
+	twice = twice.WithContext(context.WithValue(t.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv6loopback}))
+	twice.Header["Origin"] = []string{"https://mcp.example", "http://evil.example"}
+	if !rebindableOriginOnLoopback(twice) {
+		t.Error("second Origin header ignored")
+	}
+	ui := serve(func(s *Server) { lax(s); s.SetAllowedOrigins([]string{"http://ui.example"}) })
+	if code, body := send(ui, "localhost", "Origin", "http://ui.example"); code != 200 {
+		t.Errorf("allowlisted http origin: %d %s", code, body)
+	}
+	token := serve(func(s *Server) { s.SetAuthToken("x") })
+	if code, body := send(token, "localhost", "Origin", "http://ui.example", "Authorization", "Bearer x"); code != 200 {
+		t.Errorf("http origin with a token: %d %s", code, body)
+	}
+
 	// The metadata document stays public.
 	r, _ := http.NewRequest(http.MethodGet, serve(func(s *Server) {
 		s.SetProtectedResourceMetadata(map[string]any{"resource": "r"})
@@ -613,14 +646,16 @@ func TestDNSRebinding(t *testing.T) {
 
 	// Elsewhere the public name is the right one.
 	r = httptest.NewRequest(http.MethodPost, "http://mcp.example/", nil)
+	r.Header.Set("Origin", "http://mcp.example")
 	for addr, want := range map[net.Addr]bool{
 		&net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 80}: false,
 		&net.UnixAddr{Name: "/run/mcp.sock", Net: "unix"}: false,
 		&net.TCPAddr{IP: net.IPv6loopback, Port: 80}:      true,
 		&net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1")}: true,
 	} {
-		if got := foreignHostOnLoopback(r.WithContext(context.WithValue(t.Context(), http.LocalAddrContextKey, addr))); got != want {
-			t.Errorf("%v: %v", addr, got)
+		r := r.WithContext(context.WithValue(t.Context(), http.LocalAddrContextKey, addr))
+		if host, origin := foreignHostOnLoopback(r), rebindableOriginOnLoopback(r); host != want || origin != want {
+			t.Errorf("%v: %v, %v", addr, host, origin)
 		}
 	}
 }

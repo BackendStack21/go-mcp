@@ -358,7 +358,9 @@ Optional HTTP-transport hardening:
 
 - **Host check** — with neither authentication nor an allowlist set, a request that arrives on a loopback address gets `403` unless its `Host` is `localhost` or a loopback IP. Otherwise any web page could reach a local server by DNS rebinding. Any other name for the machine is refused too, such as a hosts-file alias, `host.docker.internal`, or the public name forwarded by a local reverse proxy. To use one, set a token or an allowlist.
 
-  The check cannot protect an open server reached over a LAN address or a published container port, or behind a proxy that rewrites `Host` (nginx does by default). Set a token there. An allowlist also stops web pages, provided the proxy passes `Origin` on, but it does not stop other machines, which need not send one.
+  A proxy may rewrite `Host` (nginx does by default), so such a request also gets `403` if its `Origin` is `null` or a plain `http://` one that is not local. This applies with `SetAuthFunc` too. If you serve a browser UI over plain `http://` from another name, set a token, or add its origin to the allowlist along with any other browser origins you use.
+
+  Neither check protects an open server reached over a LAN address, a published container port, or a Unix socket, or behind a proxy that removes or rewrites `Origin`. Set a token there. An allowlist also stops web pages, provided the proxy passes `Origin` on unchanged, but it does not stop other machines, which need not send one.
 
 The first two default to off; stdio is never affected — its trust model is the user launching the process.
 
@@ -377,7 +379,7 @@ srv.SetAllowedOrigins([]string{"https://claude.ai"})
 
 For OAuth-protected deployments, plug in your own token validation and advertise where clients find the authorization server. go-mcp stays dependency-free: it validates nothing itself, you bring the verifier.
 
-- `srv.SetAuthFunc(fn func(r *http.Request) bool)` — custom authenticator run on every HTTP request. When set it **wins over** `SetAuthToken` (the static token is not consulted); returning `false` yields `401`. `nil` restores the default. Setting it also turns off the Host check above, so it must demand a credential that a web page cannot supply: never accept a request because it comes from a local address.
+- `srv.SetAuthFunc(fn func(r *http.Request) bool)` — custom authenticator run on every HTTP request. When set it **wins over** `SetAuthToken` (the static token is not consulted); returning `false` yields `401`. `nil` restores the default. Setting it also turns off the Host check above (not the `Origin` one), so it must demand a credential that a web page cannot supply: never accept a request because it comes from a local address.
 - `srv.SetResourceMetadataURL(url string)` — adds `resource_metadata="<url>"` to the `WWW-Authenticate: Bearer realm="mcp"` header of every `401`, so clients can discover the authorization server. Empty restores the plain challenge.
 - `srv.SetProtectedResourceMetadata(meta map[string]any)` — serves `meta` as JSON on `GET /.well-known/oauth-protected-resource`. The endpoint is public: it skips the auth, Origin, and Host checks. `nil` (default) disables it.
 
