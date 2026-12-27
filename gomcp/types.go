@@ -2,6 +2,9 @@ package gomcp
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"math"
 	"time"
 )
 
@@ -76,10 +79,11 @@ type textContent struct {
 // omitted on success and set to true for in-band tool errors. ResultType and
 // Meta are populated only for 2026-07-28 clients.
 type toolCallResult struct {
-	Content    []textContent `json:"content"`
-	IsError    bool          `json:"isError,omitempty"`
-	ResultType string        `json:"resultType,omitempty"`
-	Meta       *resultMeta   `json:"_meta,omitempty"`
+	Content           []textContent   `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
+	ResultType        string          `json:"resultType,omitempty"`
+	Meta              *resultMeta     `json:"_meta,omitempty"`
 }
 
 // toolsListResult is the result payload for tools/list.
@@ -128,7 +132,7 @@ type resourceTemplate struct {
 // resourceContent is a single content block returned by resources/read.
 type resourceContent struct {
 	URI      string `json:"uri"`
-	MimeType string `json:"mimeType"`
+	MimeType string `json:"mimeType,omitempty"`
 	Text     string `json:"text"`
 }
 
@@ -162,13 +166,102 @@ type promptsGetResult struct {
 type Property struct {
 	Type        string `json:"type"`
 	Description string `json:"description,omitempty"`
+	// Header mirrors this argument into the Mcp-Param-<Header> HTTP request
+	// header (2026-07-28, SEP-2243) so gateways can route on it without
+	// parsing the body. Only string, integer, and boolean properties may
+	// carry it, and the name must be unique within the tool. A violation
+	// makes the tool unavailable to 2026-07-28 HTTP clients.
+	Header string `json:"x-mcp-header,omitempty"`
 }
 
-// InputSchema defines the JSON Schema for a tool's input arguments.
+// InputSchema defines the JSON Schema for a tool's input arguments. The
+// server enforces Required and each property's primitive Type before calling
+// the handler. A schema supplied in any other form (a map, json.RawMessage)
+// is advertised as is and left to the handler to enforce.
 type InputSchema struct {
 	Type       string              `json:"type"`
 	Properties map[string]Property `json:"properties"`
 	Required   []string            `json:"required,omitempty"`
+}
+
+// normalizeSchema completes an InputSchema so that it encodes as a valid JSON
+// Schema: a nil Properties map would become null, which strict clients
+// reject. Schemas of any other type pass through untouched.
+//
+// This is not a MarshalJSON method, because a struct embedding InputSchema to
+// add keywords would inherit it and lose those keywords.
+func normalizeSchema(schema any) any {
+	var s InputSchema
+	switch v := schema.(type) {
+	case InputSchema:
+		s = v
+	case *InputSchema:
+		if v != nil {
+			s = *v
+		}
+	default:
+		return schema
+	}
+	if s.Type == "" {
+		s.Type = "object"
+	}
+	if s.Properties == nil {
+		s.Properties = map[string]Property{}
+	}
+	return s
+}
+
+// validate checks args against the schema's required list and property types.
+// Where the declared type excludes null, null counts as not sent: it fails a
+// required argument, and an optional one is removed before handlers see it.
+func (s InputSchema) validate(args map[string]any) error {
+	for _, name := range s.Required {
+		if v, ok := args[name]; !ok || v == nil && !s.allowsNull(name) {
+			return fmt.Errorf("missing required argument %q", name)
+		}
+	}
+	for name, v := range args {
+		p := s.Properties[name]
+		switch {
+		case v == nil && s.allowsNull(name):
+		case v == nil:
+			delete(args, name)
+		case !matchesType(p.Type, v):
+			return fmt.Errorf("argument %q must be of type %s", name, p.Type)
+		}
+	}
+	return nil
+}
+
+// allowsNull reports whether null is a value of the named argument's type.
+func (s InputSchema) allowsNull(name string) bool {
+	typ := s.Properties[name].Type
+	return typ == "" || typ == "null"
+}
+
+// matchesType reports whether a decoded JSON value has the given JSON Schema
+// type. Unknown type names are not enforced.
+func matchesType(typ string, v any) bool {
+	ok := true
+	switch typ {
+	case "string":
+		_, ok = v.(string)
+	case "boolean":
+		_, ok = v.(bool)
+	case "number":
+		_, ok = v.(float64)
+	case "integer":
+		var f float64
+		f, ok = v.(float64)
+		ok = ok && f == math.Trunc(f)
+	case "array":
+		_, ok = v.([]any)
+	case "object":
+		_, ok = v.(map[string]any)
+	case "null":
+		ok = v == nil
+	}
+	return ok
 }
 
 // ToolAnnotations are optional hints about a tool's behavior. Clients must
@@ -183,16 +276,23 @@ type ToolAnnotations struct {
 
 // Tool defines a callable tool registered with the MCP server.
 type Tool struct {
-	Name         string           `json:"name"`
-	Title        string           `json:"title,omitempty"`
-	Description  string           `json:"description,omitempty"`
-	InputSchema  any              `json:"inputSchema"`
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	InputSchema any    `json:"inputSchema"`
+	// OutputSchema advertises structured output. When set, a handler result
+	// that is valid JSON is also returned as structuredContent.
 	OutputSchema any              `json:"outputSchema,omitempty"`
 	Annotations  *ToolAnnotations `json:"annotations,omitempty"`
 	Handler      ToolHandler      `json:"-"`
 	// Timeout overrides Server.HandlerTimeout for this tool. Zero means
 	// inherit; a negative value disables the timeout for this tool.
 	Timeout time.Duration `json:"-"`
+
+	// paramHeaders are the x-mcp-header bindings found in InputSchema, unless
+	// paramHeadersErr says why they are unusable.
+	paramHeaders    []paramHeader
+	paramHeadersErr error
 }
 
 // Resource defines a readable resource registered with the MCP server.
@@ -230,7 +330,7 @@ type PromptArg struct {
 // PromptMessage is a single message in a prompt response.
 type PromptMessage struct {
 	Role    string `json:"role"`    // "user" or "assistant"
-	Content any    `json:"content"` // string or content block object
+	Content any    `json:"content"` // content block; a plain string is sent as a text block
 }
 
 // NewTextContent creates a simple text content block.

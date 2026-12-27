@@ -1,6 +1,8 @@
 package gomcp
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,10 +51,12 @@ func TestHTTPClientNotifySurfacesErrors(t *testing.T) {
 // M4: unsupported negotiated protocol version is rejected.
 func TestClientRejectsUnsupportedProtocolVersion(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"1999-01-01","serverInfo":{"name":"x","version":"0"}}}`))
+		var req struct{ ID json.RawMessage }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"1999-01-01","serverInfo":{"name":"x","version":"0"}}}`, req.ID)
 	}))
 	defer ts.Close()
-	if _, err := NewHTTPClient(ts.URL).Initialize(t.Context(), "t", "0"); err == nil {
-		t.Fatal("expected unsupported-protocol-version error")
+	if _, err := NewHTTPClient(ts.URL).Initialize(t.Context(), "t", "0"); err == nil || !strings.Contains(err.Error(), "unsupported protocol version") {
+		t.Fatalf("want unsupported-protocol-version error, got %v", err)
 	}
 }

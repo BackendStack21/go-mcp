@@ -1,7 +1,6 @@
 package gomcp
 
 import (
-	"encoding/json"
 	"errors"
 	"strconv"
 )
@@ -12,6 +11,7 @@ import (
 const (
 	ProtocolVersion20260728 = "2026-07-28"
 	ProtocolVersion20251125 = "2025-11-25"
+	ProtocolVersion20250618 = "2025-06-18"
 	ProtocolVersion20250326 = "2025-03-26"
 	ProtocolVersion20241105 = "2024-11-05"
 )
@@ -20,12 +20,18 @@ const (
 // when the client does not request a specific revision.
 const DefaultProtocolVersion = ProtocolVersion20260728
 
+// LatestLegacyProtocolVersion is the newest revision that still has the
+// initialize handshake. 2026-07-28 removed it, so initialize never
+// negotiates anything newer than this.
+const LatestLegacyProtocolVersion = ProtocolVersion20251125
+
 // SupportedProtocolVersions is the set of protocol revisions this server
 // can negotiate. 2026-07-28 is the current spec; older dates remain so
 // existing clients that still send initialize keep working.
 var SupportedProtocolVersions = []string{
 	ProtocolVersion20260728,
 	ProtocolVersion20251125,
+	ProtocolVersion20250618,
 	ProtocolVersion20250326,
 	ProtocolVersion20241105,
 }
@@ -40,8 +46,13 @@ const (
 	ErrCodeMethodNotFound = -32601
 	// ErrCodeInvalidParams is JSON-RPC -32602.
 	ErrCodeInvalidParams = -32602
+	// ErrCodeInternal is JSON-RPC -32603.
+	ErrCodeInternal = -32603
 	// ErrCodeApplication is an implementation-defined server error.
 	ErrCodeApplication = -32000
+	// ErrCodeHeaderMismatch is MCP -32020 (SEP-2243): an MCP HTTP header is
+	// missing, malformed, or disagrees with the request body.
+	ErrCodeHeaderMismatch = -32020
 	// ErrCodeUnsupportedProtocolVersion is MCP -32022 (SEP-2575).
 	ErrCodeUnsupportedProtocolVersion = -32022
 )
@@ -50,61 +61,18 @@ const (
 // list and discover results when Server.ListTTLMs is unset.
 const DefaultListTTLMs int64 = 60_000
 
+// Reserved per-request _meta keys (SEP-2575).
+const (
+	metaKeyProtocolVersion    = "io.modelcontextprotocol/protocolVersion"
+	metaKeyClientInfo         = "io.modelcontextprotocol/clientInfo"
+	metaKeyClientCapabilities = "io.modelcontextprotocol/clientCapabilities"
+)
+
 const (
 	resultTypeComplete = "complete"
 	cacheScopePublic   = "public"
 	cacheScopePrivate  = "private"
 )
-
-// protocolVersionFromParams reads the version a client declared. 2026-07-28
-// clients put it in params._meta; initialize (legacy) puts it at the top
-// level of params. An empty string means the client did not declare one.
-func protocolVersionFromParams(params json.RawMessage) string {
-	if ver := metaProtocolVersion(params); ver != "" {
-		return ver
-	}
-	if len(params) == 0 {
-		return ""
-	}
-	var envelope struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := json.Unmarshal(params, &envelope); err != nil {
-		return ""
-	}
-	return envelope.ProtocolVersion
-}
-
-// metaProtocolVersion reads only the 2026-07-28 per-request _meta version.
-// A missing key is not an error — legacy clients omit _meta entirely.
-func metaProtocolVersion(params json.RawMessage) string {
-	if len(params) == 0 {
-		return ""
-	}
-	var envelope struct {
-		Meta struct {
-			ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
-		} `json:"_meta"`
-	}
-	if err := json.Unmarshal(params, &envelope); err != nil {
-		return ""
-	}
-	return envelope.Meta.ProtocolVersion
-}
-
-// cursorFromParams reads the optional pagination cursor from list params.
-func cursorFromParams(params json.RawMessage) string {
-	if len(params) == 0 {
-		return ""
-	}
-	var envelope struct {
-		Cursor string `json:"cursor"`
-	}
-	if err := json.Unmarshal(params, &envelope); err != nil {
-		return ""
-	}
-	return envelope.Cursor
-}
 
 // isSupportedProtocolVersion reports whether v is one of the revisions
 // this server can speak.
@@ -118,24 +86,19 @@ func isSupportedProtocolVersion(v string) bool {
 }
 
 // negotiateProtocolVersion picks the version the server will use for a
-// legacy initialize handshake. A supported client version is echoed so
+// legacy initialize handshake. A supported legacy version is echoed so
 // older clients keep seeing the revision they asked for. Anything else
-// (empty or unknown) falls back to the server's configured default.
+// (empty, unknown, or 2026-07-28, which has no handshake) falls back to the
+// server's configured version, or to LatestLegacyProtocolVersion when that
+// is itself 2026-07-28.
 func negotiateProtocolVersion(requested, fallback string) string {
-	if isSupportedProtocolVersion(requested) {
+	if isSupportedProtocolVersion(requested) && requested != ProtocolVersion20260728 {
 		return requested
 	}
-	if fallback != "" {
+	if fallback != "" && fallback != ProtocolVersion20260728 {
 		return fallback
 	}
-	return DefaultProtocolVersion
-}
-
-// speaks2026 reports whether this request is using the 2026-07-28 wire
-// shape. Legacy clients omit _meta entirely; their responses stay in the
-// pre-2026 shape so extra fields cannot trip a strict decoder.
-func speaks2026(params json.RawMessage) bool {
-	return metaProtocolVersion(params) == ProtocolVersion20260728
+	return LatestLegacyProtocolVersion
 }
 
 // paginate returns items[start:end] and an opaque next cursor. pageSize
