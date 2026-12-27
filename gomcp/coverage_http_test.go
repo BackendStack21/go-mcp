@@ -38,6 +38,13 @@ func newFullTestServer(t *testing.T) *httptest.Server {
 	return ts
 }
 
+// contentText returns the text of a message's text content block.
+func contentText(m PromptMessage) string {
+	block, _ := m.Content.(map[string]any)
+	text, _ := block["text"].(string)
+	return text
+}
+
 func mustInit(t *testing.T, c Client) {
 	t.Helper()
 	if _, err := c.Initialize(context.Background(), "t", "0"); err != nil {
@@ -105,7 +112,7 @@ func TestHTTPClientFullSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 || msgs[0].Content != "prompt arg" {
+	if len(msgs) != 1 || contentText(msgs[0]) != "prompt arg" {
 		t.Fatalf("messages = %+v", msgs)
 	}
 
@@ -156,21 +163,30 @@ func TestDecodeRPCResponseErrors(t *testing.T) {
 	}
 }
 
-// sseData handles "data:" without space and multi-line bodies.
-func TestSSEDataVariants(t *testing.T) {
-	if got := string(sseData([]byte("data:{\"a\":1}\n"))); got != `{"a":1}` {
-		t.Fatalf("no-space variant = %q", got)
+// readSSEResponse accepts "data:" without a space, joins multi-line data, and
+// skips comments and events that are not the response.
+func TestReadSSEResponse(t *testing.T) {
+	const want = `{"jsonrpc":"2.0","id":7,"result":{}}`
+	for name, stream := range map[string]string{
+		"no space":         "data:" + want + "\n\n",
+		"crlf":             "event: message\r\ndata: " + want + "\r\n\r\n",
+		"unterminated":     "data: " + want,
+		"comment":          ": ping\n\ndata: " + want + "\n\n",
+		"notifications":    "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\ndata: " + want + "\n\n",
+		"server request":   "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n\ndata: " + want + "\n\n",
+		"another response": "data: {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"x\":1}}\n\ndata: " + want + "\n\n",
+	} {
+		got, err := readSSEResponse(strings.NewReader(stream), 7)
+		if err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v", name, got, err)
+		}
 	}
-	if got := string(sseData([]byte(": ping\ndata: one\ndata: two\n"))); got != "one" {
-		t.Fatalf("first data line = %q", got)
+	multi, err := readSSEResponse(strings.NewReader("data: {\"id\":7,\ndata: \"result\":{}}\n\n"), 7)
+	if err != nil || string(multi) != "{\"id\":7,\n\"result\":{}}" {
+		t.Errorf("multi-line data: %q, %v", multi, err)
 	}
-}
-
-// marshalHTTP never fails for JSONRPCError; exercise it directly anyway.
-func TestMarshalHTTP(t *testing.T) {
-	b := marshalHTTP(NewJSONRPCError(1, -32600, "x"))
-	if !strings.Contains(string(b), "-32600") {
-		t.Fatalf("marshalled = %s", b)
+	if _, err := readSSEResponse(strings.NewReader(": nothing\n\n"), 7); err == nil {
+		t.Error("want error for a stream without a response")
 	}
 }
 

@@ -94,7 +94,7 @@ func TestE2EHTTPLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 || msgs[0].Content != "review main.go" {
+	if len(msgs) != 1 || contentText(msgs[0]) != "review main.go" {
 		t.Fatalf("prompt messages = %+v", msgs)
 	}
 }

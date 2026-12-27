@@ -1,0 +1,570 @@
+package gomcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// serve feeds lines to a fresh stdio loop and returns the response lines.
+func serve(t *testing.T, srv *Server, lines ...string) []string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := srv.RunWithIO(strings.NewReader(strings.Join(lines, "\n")+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+}
+
+// modernReq builds a 2026-07-28 request; params is the body of the params
+// object without braces.
+func modernReq(method, params string) string {
+	if params != "" {
+		params += ","
+	}
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":{%s"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`, method, params)
+}
+
+func okTool(name string, schema any) Tool {
+	return Tool{Name: name, InputSchema: schema, Handler: func(context.Context, map[string]any) (string, error) { return "ok", nil }}
+}
+
+func TestRequestIDHandling(t *testing.T) {
+	srv := NewServer("id", "1")
+	for in, want := range map[string]string{
+		`9007199254740993`: `{"jsonrpc":"2.0","id":9007199254740993,"result":{}}`,
+		`"a"`:              `{"jsonrpc":"2.0","id":"a","result":{}}`,
+		`null`:             `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`,
+		`{"a":1}`:          `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`,
+		`true`:             `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`,
+	} {
+		got := serve(t, srv, `{"jsonrpc":"2.0","id":`+in+`,"method":"ping"}`)
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("id %s: %q", in, got)
+		}
+	}
+}
+
+func TestMessageClassification(t *testing.T) {
+	srv := NewServer("m", "1")
+	for in, want := range map[string]string{
+		`{"jsonrpc":"2.0","id":1,"result":{}}`:                         "", // a response is never answered
+		`{"jsonrpc":"2.0","id":null,"error":{"code":1,"message":"x"}}`: "",
+		`{"jsonrpc":"2.0","method":"notifications/x","params":[1]}`:    "",
+		`null`:                           "-32600",
+		`{"jsonrpc":"1.0","method":"x"}`: "-32600",
+		`{"jsonrpc":"2.0","id":1,"METHOD":"ping"}`:                                            "-32600", // keys are case-sensitive
+		`{"jsonrpc":"2.0","id":1,"method":"nope","METHOD":"ping"}`:                            "-32601",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[]}`:                          "-32602",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":1}}`:                "-32602",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`:                                      "-32602",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":[]}}`: "-32602",
+	} {
+		got := strings.Join(serve(t, srv, in), "\n")
+		if want == "" && got != "" || !strings.Contains(got, want) {
+			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestInitializeNeverNegotiatesModern(t *testing.T) {
+	srv := NewServer("i", "1")
+	for req, want := range map[string]string{
+		"2025-06-18": "2025-06-18",
+		"2026-07-28": "2025-11-25",
+		"2099-01-01": "2025-11-25",
+	} {
+		got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"`+req+`"}}`)
+		if len(got) != 1 || !strings.Contains(got[0], `"protocolVersion":"`+want+`"`) {
+			t.Errorf("%s: %q", req, got)
+		}
+	}
+}
+
+func TestModernDispatch(t *testing.T) {
+	srv := NewServer("d", "1")
+	for _, m := range []string{"initialize", "ping", "notifications/initialized", "nope"} {
+		if got := serve(t, srv, modernReq(m, "")); len(got) != 1 || !strings.Contains(got[0], "-32601") {
+			t.Errorf("%s: %q", m, got)
+		}
+	}
+	if got := serve(t, srv, modernReq("tools/call", `"name":"nope"`)); !strings.Contains(got[0], "-32602") {
+		t.Errorf("unknown tool: %q", got)
+	}
+}
+
+func TestWireShapesAreSpecValid(t *testing.T) {
+	srv := NewServer("w", "1")
+	srv.AddTool(okTool("bare", InputSchema{Type: "object"}))
+	srv.AddTool(okTool("nil", nil))
+	shared := []PromptMessage{{Role: "user", Content: "hi"}}
+	srv.AddPrompt(Prompt{Name: "p", Arguments: []PromptArg{{Name: "a", Required: true}},
+		Handler: func(context.Context, map[string]any) ([]PromptMessage, error) { return shared, nil }})
+	srv.AddPrompt(Prompt{Name: "none",
+		Handler: func(context.Context, map[string]any) ([]PromptMessage, error) { return nil, nil }})
+
+	got := serve(t, srv,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"p","arguments":{"a":"x"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"p"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"none"}}`)
+	for i, want := range []string{
+		`{"tools":[{"name":"bare","inputSchema":{"type":"object","properties":{}}},{"name":"nil","inputSchema":{"type":"object","properties":{}}}]}`,
+		`"content":{"text":"hi","type":"text"}`,
+		`"code":-32602,"message":"Invalid params: missing required argument \"a\""`,
+		`{"messages":[]}`,
+	} {
+		if !strings.Contains(got[i], want) {
+			t.Errorf("response %d = %s, want %s", i+1, got[i], want)
+		}
+	}
+	if shared[0].Content != "hi" {
+		t.Error("the handler's slice was modified")
+	}
+}
+
+func TestStructuredContent(t *testing.T) {
+	for _, tc := range []struct{ out, legacy, modern string }{
+		{`{"a":1}`, `"structuredContent":{"a":1}`, `"structuredContent":{"a":1}`},
+		{`[1]`, "", `"structuredContent":[1]`},
+		{`plain`, "", ""},
+		{``, "", ""},
+	} {
+		srv := NewServer("s", "1")
+		srv.AddTool(Tool{Name: "t", OutputSchema: map[string]any{"type": "object"},
+			Handler: func(context.Context, map[string]any) (string, error) { return tc.out, nil }})
+		got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t"}}`, modernReq("tools/call", `"name":"t"`))
+		for i, want := range []string{tc.legacy, tc.modern} {
+			if has := strings.Contains(got[i], "structuredContent"); has != (want != "") || !strings.Contains(got[i], want) {
+				t.Errorf("output %q, response %d: %s", tc.out, i, got[i])
+			}
+		}
+	}
+}
+
+func TestToolArgumentValidation(t *testing.T) {
+	srv := NewServer("v", "1")
+	srv.AddTool(okTool("t", InputSchema{
+		Properties: map[string]Property{"s": {Type: "string"}, "i": {Type: "integer"}, "n": {Type: "number"},
+			"b": {Type: "boolean"}, "a": {Type: "array"}, "o": {Type: "object"}, "x": {Type: "custom"}},
+		Required: []string{"s"},
+	}))
+	for args, want := range map[string]string{
+		`{"s":"x","i":3,"n":1.5,"b":true,"a":[],"o":{},"x":1,"extra":1}`: "ok",
+		`{"s":"x","i":3.0,"b":null}`:                                     "ok",
+		`{}`:                                                             `missing required argument \"s\"`,
+		`{"s":null}`:                                                     `missing required argument \"s\"`,
+		`{"s":1}`:                                                        `argument \"s\" must be of type string`,
+		`{"s":"x","i":1.5}`:                                              `must be of type integer`,
+		`{"s":"x","n":"1"}`:                                              `must be of type number`,
+		`{"s":"x","b":0}`:                                                `must be of type boolean`,
+		`{"s":"x","a":{}}`:                                               `must be of type array`,
+		`{"s":"x","o":[]}`:                                               `must be of type object`,
+	} {
+		got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":`+args+`}}`)[0]
+		if !strings.Contains(got, want) || strings.Contains(got, `"isError":true`) != (want != "ok") {
+			t.Errorf("%s: %s", args, got)
+		}
+	}
+}
+
+// A result with no JSON form used to end the dispatch loop.
+func TestUnencodableResultKeepsServing(t *testing.T) {
+	srv := NewServer("u", "1")
+	srv.AddPrompt(Prompt{Name: "p", Handler: func(context.Context, map[string]any) ([]PromptMessage, error) {
+		return []PromptMessage{{Role: "user", Content: make(chan int)}}, nil
+	}})
+	got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p"}}`, `{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	if len(got) != 2 || !strings.Contains(got[0], `"id":1,"error":{"code":-32603`) || !strings.Contains(got[1], `"id":2`) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestCacheScopeDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		scope string
+		setup func(*Server)
+		want  string
+	}{
+		{"", func(*Server) {}, "public"},
+		{"", func(s *Server) { s.SetAuthToken("k") }, "private"},
+		{"", func(s *Server) { s.SetAuthFunc(func(*http.Request) bool { return true }) }, "private"},
+		{"public", func(s *Server) { s.SetAuthToken("k") }, "public"},
+		{"Private", func(*Server) {}, "private"},
+	} {
+		srv := NewServer("c", "1")
+		srv.CacheScope = tc.scope
+		tc.setup(srv)
+		if got := srv.cacheScope(); got != tc.want {
+			t.Errorf("CacheScope %q: got %q, want %q", tc.scope, got, tc.want)
+		}
+	}
+}
+
+// --- HTTP server ---
+
+func post(t *testing.T, h http.Handler, body string, headers ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	for i := 0; i < len(headers); i += 2 {
+		r.Header.Add(headers[i], headers[i+1])
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// The body used to go through the stdio line loop, so pretty-printed JSON
+// failed and one POST could smuggle in several messages.
+func TestHTTPBodyIsOneMessage(t *testing.T) {
+	h := NewServer("b", "1").Handler()
+	if w := post(t, h, "{\n \"jsonrpc\": \"2.0\",\n \"id\": 1,\n \"method\": \"ping\"\n}\n"); w.Body.String() != `{"jsonrpc":"2.0","id":1,"result":{}}`+"\n" {
+		t.Errorf("pretty-printed: %s", w.Body)
+	}
+	for _, body := range []string{testPing + "\n" + testPing, ""} {
+		if w := post(t, h, body); strings.Count(w.Body.String(), "jsonrpc") != 1 || !strings.Contains(w.Body.String(), "-32700") {
+			t.Errorf("%q: %d %s", body, w.Code, w.Body)
+		}
+	}
+	srv := NewServer("cap", "1")
+	srv.MaxRequestBytes = int64(len(testPing))
+	if w := post(t, srv.Handler(), testPing); !strings.Contains(w.Body.String(), `"result"`) {
+		t.Errorf("body of exactly the maximum size: %s", w.Body)
+	}
+}
+
+func TestHTTPModernHeaders(t *testing.T) {
+	srv := NewServer("h", "1")
+	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{
+		"region": {Type: "string", Header: "Region"}, "n": {Type: "integer", Header: "N"}}}))
+	srv.AddTool(okTool("né", nil))
+	h := srv.Handler()
+
+	const ver, m, n = "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"
+	const v26 = ProtocolVersion20260728
+	list := modernReq("tools/list", "")
+	call := modernReq("tools/call", `"name":"t"`)
+	region := modernReq("tools/call", `"name":"t","arguments":{"region":"eu","n":42}`)
+	legacy := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	note := `{"jsonrpc":"2.0","method":"notifications/x"}`
+
+	for _, tc := range []struct {
+		name, body string
+		headers    []string
+		status     int
+		want       string
+	}{
+		{"valid list", list, []string{ver, v26, m, "tools/list"}, 200, `"resultType":"complete"`},
+		{"missing version", list, []string{m, "tools/list"}, 400, "-32020"},
+		{"version mismatch", list, []string{ver, "2025-11-25", m, "tools/list"}, 400, "-32020"},
+		{"repeated version", list, []string{ver, v26, ver, v26, m, "tools/list"}, 400, "-32020"},
+		{"missing method", list, []string{ver, v26}, 400, "-32020"},
+		{"method mismatch", call, []string{ver, v26, m, "tools/list", n, "t"}, 400, "-32020"},
+		{"method is case-sensitive", list, []string{ver, v26, m, "Tools/List"}, 400, "-32020"},
+		{"repeated method", list, []string{ver, v26, m, "tools/list", m, "tools/call"}, 400, "-32020"},
+
+		{"valid call", call, []string{ver, v26, m, "tools/call", n, "t"}, 200, `"ok"`},
+		{"missing name", call, []string{ver, v26, m, "tools/call"}, 400, "-32020"},
+		{"name mismatch", call, []string{ver, v26, m, "tools/call", n, "safe"}, 400, "-32020"},
+		{"encoded name", modernReq("tools/call", `"name":"né"`), []string{ver, v26, m, "tools/call", n, encodeHeaderValue("né")}, 200, `"ok"`},
+		{"bad base64 name", call, []string{ver, v26, m, "tools/call", n, "=?base64?!?="}, 400, "-32020"},
+
+		{"valid params", region, []string{ver, v26, m, "tools/call", n, "t", "Mcp-Param-Region", "eu", "Mcp-Param-N", "42.0"}, 200, `"ok"`},
+		{"missing param", region, []string{ver, v26, m, "tools/call", n, "t", "Mcp-Param-N", "42"}, 400, "-32020"},
+		{"param mismatch", region, []string{ver, v26, m, "tools/call", n, "t", "Mcp-Param-Region", "us", "Mcp-Param-N", "42"}, 400, "-32020"},
+		{"param without argument", call, []string{ver, v26, m, "tools/call", n, "t", "Mcp-Param-Region", "eu"}, 400, "-32020"},
+
+		{"unknown method", modernReq("nope", ""), []string{ver, v26, m, "nope"}, 404, "-32601"},
+		{"parse error", `{`, []string{ver, v26}, 400, "-32700"},
+		{"missing _meta", legacy, []string{ver, v26, m, "tools/list"}, 400, "-32602"},
+		{"notification", note, []string{ver, v26}, 202, ""},
+		{"notification method mismatch", note, []string{ver, v26, m, "x"}, 400, "-32020"},
+
+		{"legacy without header", legacy, nil, 200, `"tools"`},
+		{"legacy with header", legacy, []string{ver, "2025-06-18"}, 200, `"tools"`},
+		{"legacy unsupported header", legacy, []string{ver, "1999-01-01"}, 400, "-32022"},
+		{"legacy ignores Mcp-Method", legacy, []string{ver, "2025-11-25", m, "x"}, 200, `"tools"`},
+		{"initialize negotiates regardless", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, []string{ver, "2099-01-01"}, 200, "2025-11-25"},
+		{"legacy unknown method", `{"jsonrpc":"2.0","id":1,"method":"nope"}`, nil, 200, "-32601"},
+	} {
+		w := post(t, h, tc.body, tc.headers...)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) {
+			t.Errorf("%s: %d %s, want %d %s", tc.name, w.Code, w.Body, tc.status, tc.want)
+		}
+	}
+}
+
+func TestHTTPBearerScheme(t *testing.T) {
+	srv := NewServer("a", "1")
+	srv.SetAuthToken("k")
+	for authz, want := range map[string]int{
+		"Bearer k": 200, "bearer k": 200, "Bearer K": 401, "Bearer": 401, "Basic k": 401, "Bearerk": 401, "k": 401, "Bearer k ": 401,
+	} {
+		if w := post(t, srv.Handler(), testPing, "Authorization", authz); w.Code != want {
+			t.Errorf("%q: %d, want %d", authz, w.Code, want)
+		}
+	}
+}
+
+// --- header encoding and annotations ---
+
+func TestHeaderValueRoundTrip(t *testing.T) {
+	for _, s := range []string{"", "plain", "a b", " lead", "trail\t", "né", "a\r\nX-Evil: 1", "=?base64?eA==?=", "=?base64?", "\x7f"} {
+		enc := encodeHeaderValue(s)
+		if strings.ContainsAny(enc, "\r\n") {
+			t.Errorf("%q encodes to a raw newline", s)
+		}
+		if got, ok := decodeHeaderValue(enc); !ok || got != s {
+			t.Errorf("%q -> %q -> %q, %v", s, enc, got, ok)
+		}
+	}
+	for _, bad := range []string{"=?base64?!?=", "=?base64?eA?=", "=?base64?/w==?="} {
+		if _, ok := decodeHeaderValue(bad); ok {
+			t.Errorf("%q should not decode", bad)
+		}
+	}
+}
+
+func TestParamHeadersFromSchema(t *testing.T) {
+	for _, tc := range []struct {
+		schema string
+		want   string // header names, or "error"
+	}{
+		{`{"type":"object"}`, ""},
+		{`{"properties":{"a":{"type":"string","x-mcp-header":"A"},"o":{"type":"object","properties":{"b":{"type":"boolean","x-mcp-header":"B"}}}}}`, "A B"},
+		{`{"properties":{"x-mcp-header":{"type":"string"}}}`, ""}, // a property of that name
+		{`{"properties":{"a":{"type":"object","default":{"x-mcp-header":"A"}}}}`, ""},
+		{`{"x-mcp-header":"A","type":"string"}`, "error"},
+		{`{"properties":{"a":{"type":"number","x-mcp-header":"A"}}}`, "error"},
+		{`{"properties":{"a":{"type":"string","x-mcp-header":""}}}`, "error"},
+		{`{"properties":{"a":{"type":"string","x-mcp-header":"A B"}}}`, "error"},
+		{`{"properties":{"a":{"type":"string","x-mcp-header":"A"},"b":{"type":"string","x-mcp-header":"a"}}}`, "error"},
+		{`{"properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"A"}}}}`, "error"},
+		{`{"anyOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]}`, "error"},
+	} {
+		hs, err := paramHeadersFromSchema(json.RawMessage(tc.schema))
+		names := []string{}
+		for _, h := range hs {
+			names = append(names, h.name)
+		}
+		got := strings.Join(names, " ")
+		if err != nil {
+			got = "error"
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %q (%v), want %q", tc.schema, got, err, tc.want)
+		}
+	}
+}
+
+// --- HTTP client ---
+
+func TestClientSpeaksModernOverHTTP(t *testing.T) {
+	srv := NewServer("modern", "3")
+	srv.SetInstructions("hello")
+	srv.ListPageSize = 1
+	srv.AddTool(okTool("a", nil))
+	srv.AddTool(okTool("né", InputSchema{Properties: map[string]Property{"n": {Type: "integer", Header: "N"}, "s": {Type: "string", Header: "S"}}}))
+	srv.AddTool(okTool("z-misannotated", map[string]any{"type": "object", "x-mcp-header": "X"}))
+	var methods, versions []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Header.Get("Mcp-Method"))
+		versions = append(versions, r.Header.Get("MCP-Protocol-Version"))
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	c := NewHTTPClient(ts.URL)
+	res, err := c.Initialize(t.Context(), "t", "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ProtocolVersion != ProtocolVersion20260728 || res.ServerInfo != (ServerInfo{"modern", "3"}) || res.Instructions != "hello" {
+		t.Fatalf("result = %+v", res)
+	}
+	if err := c.NotifyInitialized(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The annotated tool is called before it has been listed: the server
+	// refuses, and the client learns the annotations and retries.
+	if out, err := c.CallTool(t.Context(), "né", map[string]any{"n": 7, "s": "ünï"}); err != nil || out != "ok" {
+		t.Fatalf("CallTool = %q, %v", out, err)
+	}
+	tools, err := c.ListTools(t.Context())
+	if err != nil || len(tools) != 2 {
+		t.Fatalf("want both pages without the misannotated tool, got %d, %v", len(tools), err)
+	}
+	var re *RPCError
+	if _, err := c.CallTool(t.Context(), "nope", nil); !asRPCError(err, &re) || re.Code != ErrCodeInvalidParams {
+		t.Fatalf("unknown tool: %v", err)
+	}
+	if methods[0] != "server/discover" || strings.Contains(strings.Join(methods, " "), "initialize") {
+		t.Errorf("methods = %v", methods)
+	}
+	for _, v := range versions {
+		if v != ProtocolVersion20260728 {
+			t.Errorf("versions = %v", versions)
+		}
+	}
+}
+
+func asRPCError(err error, target **RPCError) bool {
+	re, ok := err.(*RPCError)
+	*target = re
+	return ok
+}
+
+// A stateful pre-2026 server: rejects server/discover, assigns a session, and
+// requires both it and the negotiated version on every later request.
+func TestClientFallsBackToLegacySession(t *testing.T) {
+	var deleted bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted = r.Header.Get("Mcp-Session-Id") == "sess"
+			return
+		}
+		var req struct {
+			ID     json.RawMessage
+			Method string
+			Params map[string]any
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == "initialize" {
+			if req.Params["protocolVersion"] != LatestLegacyProtocolVersion {
+				t.Errorf("requested %v", req.Params["protocolVersion"])
+			}
+			w.Header().Set("Mcp-Session-Id", "sess")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"old","version":"1"}}}`, req.ID)
+			return
+		}
+		if r.Header.Get("Mcp-Session-Id") != "sess" || r.Header.Get("MCP-Protocol-Version") != "2025-06-18" {
+			http.Error(w, "no session", http.StatusBadRequest)
+			return
+		}
+		if req.Params["_meta"] != nil {
+			t.Errorf("legacy %s carries _meta", req.Method)
+		}
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}`, req.ID)
+	}))
+	defer ts.Close()
+
+	c := NewHTTPClient(ts.URL)
+	res, err := c.Initialize(t.Context(), "t", "0")
+	if err != nil || res.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	if err := c.NotifyInitialized(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListTools(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil || !deleted {
+		t.Fatalf("Close: %v, session deleted = %v", err, deleted)
+	}
+}
+
+func TestClientRedirectPolicy(t *testing.T) {
+	leaked := false
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { leaked = true }))
+	defer other.Close()
+	inner := NewServer("r", "1").Handler()
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", inner)
+	mux.Handle("/same", http.RedirectHandler("/mcp", http.StatusTemporaryRedirect))
+	mux.Handle("/get", http.RedirectHandler("/mcp", http.StatusFound))
+	mux.Handle("/other", http.RedirectHandler(other.URL, http.StatusPermanentRedirect))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	for path, ok := range map[string]bool{"/same": true, "/get": false, "/other": false} {
+		_, err := NewHTTPClientWithToken(ts.URL+path, "secret").ListTools(t.Context())
+		if (err == nil) != ok {
+			t.Errorf("%s: err = %v", path, err)
+		}
+	}
+	if leaked {
+		t.Error("request was forwarded to another origin")
+	}
+
+	for _, tc := range []struct {
+		from, to string
+		ok       bool
+	}{
+		{"http://h/a", "https://h/a", true},
+		{"https://h/a", "http://h/a", false},
+		{"http://h:8080/", "https://h/", false},
+		{"https://h/", "https://h:443/", true},
+		{"https://h/", "https://evil.h/", false},
+	} {
+		from, _ := http.NewRequest(http.MethodPost, tc.from, nil)
+		to, _ := http.NewRequest(http.MethodPost, tc.to, nil)
+		if err := checkRedirect(to, []*http.Request{from}); (err == nil) != tc.ok {
+			t.Errorf("%s -> %s: %v", tc.from, tc.to, err)
+		}
+	}
+}
+
+// canned answers every request with result, echoing the id unless id is set.
+func canned(t *testing.T, id, result string) *HTTPClient {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ ID json.RawMessage }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if id != "" {
+			req.ID = json.RawMessage(id)
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, result)
+	}))
+	t.Cleanup(ts.Close)
+	return NewHTTPClient(ts.URL)
+}
+
+func TestClientRejectsMisbehavingServer(t *testing.T) {
+	for name, tc := range map[string]struct{ id, result, want string }{
+		"foreign id":      {"99", `{"tools":[]}`, "does not match"},
+		"cursor loop":     {"", `{"tools":[],"nextCursor":"x"}`, "repeated a pagination cursor"},
+		"input required":  {"", `{"resultType":"input_required"}`, "unsupported result type"},
+		"tools not array": {"", `{"tools":{}}`, "decode result"},
+	} {
+		if _, err := canned(t, tc.id, tc.result).ListTools(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := readCapped(strings.NewReader("12345"), 4); err == nil {
+		t.Error("oversized response must fail, not be truncated")
+	}
+}
+
+// An SSE stream the server leaves open must not hang the call.
+func TestClientReturnsBeforeSSEStreamCloses(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := NewHTTPClient(ts.URL).ListTools(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

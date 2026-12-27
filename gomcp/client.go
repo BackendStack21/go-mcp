@@ -8,19 +8,28 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"os/exec"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Client is an MCP client speaking to a server over any transport.
 // All methods are safe for concurrent use.
 type Client interface {
-	// Initialize performs the MCP handshake and returns the server's
-	// capabilities. Call it once before other requests.
+	// Initialize negotiates a protocol version and returns the server's
+	// identity. It probes with server/discover and speaks 2026-07-28 if the
+	// server does; otherwise it falls back to the legacy initialize
+	// handshake. Call it once before other requests.
 	Initialize(ctx context.Context, clientName, clientVersion string) (*InitializeResult, error)
-	// NotifyInitialized sends the notifications/initialized notice.
+	// NotifyInitialized sends the notifications/initialized notice that
+	// completes a legacy handshake. It does nothing once 2026-07-28 has been
+	// negotiated, which has no handshake.
 	NotifyInitialized(ctx context.Context) error
 	// ListTools returns the server's registered tools.
 	ListTools(ctx context.Context) ([]Tool, error)
@@ -34,8 +43,8 @@ type Client interface {
 	ListPrompts(ctx context.Context) ([]Prompt, error)
 	// GetPrompt renders one prompt with arguments.
 	GetPrompt(ctx context.Context, name string, args map[string]any) ([]PromptMessage, error)
-	// Close releases transport resources (HTTP client: no-op; stdio:
-	// terminates the subprocess).
+	// Close releases transport resources (HTTP: ends the server's session,
+	// if it assigned one; stdio: shuts the subprocess down).
 	Close() error
 }
 
@@ -53,97 +62,296 @@ type InitializeResult struct {
 }
 
 // ClientProtocolVersion is the protocol version HTTPClient and StdioClient
-// request by default.
+// prefer. Servers that do not speak it are offered
+// LatestLegacyProtocolVersion instead.
 const ClientProtocolVersion = DefaultProtocolVersion
+
+// RPCError is a JSON-RPC error returned by the server.
+type RPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+// Error implements error.
+func (e *RPCError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message) }
+
+// outbound is one message to send, before it is given a JSON-RPC id.
+type outbound struct {
+	method string
+	params map[string]any
+	// version is the negotiated revision, "" before negotiation.
+	version string
+	// bindings are the called tool's Mcp-Param-* headers (HTTP only).
+	bindings []paramHeader
+}
+
+func (m outbound) encode(id *int64) ([]byte, error) {
+	msg := map[string]any{"jsonrpc": "2.0", "method": m.method}
+	if m.params != nil {
+		msg["params"] = m.params
+	}
+	if id != nil {
+		msg["id"] = *id
+	}
+	return json.Marshal(msg)
+}
 
 // rpcCaller issues one JSON-RPC request and decodes the result into out.
 type rpcCaller interface {
-	call(ctx context.Context, method string, params any, out any) error
-	notify(ctx context.Context, method string, params any) error
+	call(ctx context.Context, msg outbound, out any) error
+	notify(ctx context.Context, msg outbound) error
 }
 
 // --- shared JSON-RPC plumbing ---
 
-type rpcWireParams struct {
-	Name      string         `json:"name,omitempty"`
-	Arguments map[string]any `json:"arguments,omitempty"`
-	URI       string         `json:"uri,omitempty"`
-}
-
 func decodeRPCResponse(body []byte, out any) error {
 	var env struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Result  json.RawMessage `json:"result"`
-		Error   *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Result json.RawMessage `json:"result"`
+		Error  *RPCError       `json:"error"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return fmt.Errorf("malformed response: %w", err)
 	}
 	if env.Error != nil {
-		return fmt.Errorf("rpc error %d: %s", env.Error.Code, env.Error.Message)
+		return env.Error
 	}
 	if len(env.Result) == 0 {
-		return fmt.Errorf("response has no result: %s", strings.TrimSpace(string(body)))
+		return fmt.Errorf("response has no result: %s", snippet(body))
 	}
-	if out != nil {
-		if err := json.Unmarshal(env.Result, out); err != nil {
-			return fmt.Errorf("decode result: %w", err)
-		}
+	if out == nil {
+		return nil
+	}
+	// 2026-07-28 results say what kind they are. Anything but "complete"
+	// (say, a request for more input) must not be mistaken for an answer.
+	var kind struct {
+		ResultType string `json:"resultType"`
+	}
+	if json.Unmarshal(env.Result, &kind) == nil && kind.ResultType != "" && kind.ResultType != resultTypeComplete {
+		return fmt.Errorf("unsupported result type %q", kind.ResultType)
+	}
+	if err := json.Unmarshal(env.Result, out); err != nil {
+		return fmt.Errorf("decode result: %w", err)
 	}
 	return nil
 }
 
-func clientMethods(c rpcCaller, protoVersion func() string) clientCore {
-	return clientCore{c: c, protoVersion: protoVersion}
+// snippet trims a peer-supplied body for use in an error message.
+func snippet(body []byte) string {
+	const max = 4096
+	body = bytes.TrimSpace(body)
+	if len(body) > max {
+		return string(body[:max]) + "..."
+	}
+	return string(body)
 }
 
+const (
+	// discoverTimeout bounds the server/discover probe, so a legacy server
+	// that ignores unknown methods still gets its handshake.
+	discoverTimeout = 5 * time.Second
+	// maxListPages stops a server from paginating forever.
+	maxListPages = 1000
+)
+
+// clientCore implements the Client methods over any rpcCaller.
 type clientCore struct {
-	c            rpcCaller
-	protoVersion func() string
+	c rpcCaller
+	// mirrorsHeaders is set by the HTTP transport, which must send
+	// Mcp-Param-* headers and refuse tools that misdeclare them.
+	mirrorsHeaders bool
+
+	mu         sync.RWMutex
+	version    string // negotiated revision, "" before Initialize
+	clientInfo map[string]string
+	bindings   map[string][]paramHeader // by tool name, from ListTools
 }
 
-func (cc clientCore) Initialize(ctx context.Context, clientName, clientVersion string) (*InitializeResult, error) {
-	var res InitializeResult
-	err := cc.c.call(ctx, "initialize", map[string]any{
-		"protocolVersion": cc.protoVersion(),
+// request sends one request in the negotiated protocol's shape.
+func (cc *clientCore) request(ctx context.Context, method string, params map[string]any, bindings []paramHeader, out any) error {
+	cc.mu.RLock()
+	version, info := cc.version, cc.clientInfo
+	cc.mu.RUnlock()
+	return cc.send(ctx, version, info, method, params, bindings, out)
+}
+
+func (cc *clientCore) send(ctx context.Context, version string, info map[string]string, method string, params map[string]any, bindings []paramHeader, out any) error {
+	if version == ProtocolVersion20260728 {
+		params["_meta"] = map[string]any{
+			metaKeyProtocolVersion:    version,
+			metaKeyClientInfo:         info,
+			metaKeyClientCapabilities: map[string]any{},
+		}
+	}
+	return cc.c.call(ctx, outbound{method: method, params: params, version: version, bindings: bindings}, out)
+}
+
+func (cc *clientCore) negotiated(version string, info map[string]string) {
+	cc.mu.Lock()
+	cc.version, cc.clientInfo, cc.bindings = version, info, nil
+	cc.mu.Unlock()
+}
+
+func (cc *clientCore) Initialize(ctx context.Context, clientName, clientVersion string) (*InitializeResult, error) {
+	info := map[string]string{"name": clientName, "version": clientVersion}
+	res, err := cc.discover(ctx, info)
+	if err == nil {
+		cc.negotiated(ProtocolVersion20260728, info)
+		return res, nil
+	}
+	if errors.Is(err, ErrUnauthorized) || ctx.Err() != nil {
+		return nil, err
+	}
+
+	// Any other failure may just be a legacy server's way of not knowing
+	// server/discover. If the server is really down, this fails too.
+	res = &InitializeResult{}
+	err = cc.send(ctx, "", nil, "initialize", map[string]any{
+		"protocolVersion": LatestLegacyProtocolVersion,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]string{"name": clientName, "version": clientVersion},
-	}, &res)
+		"clientInfo":      info,
+	}, nil, res)
 	if err != nil {
 		return nil, err
 	}
 	if !isSupportedProtocolVersion(res.ProtocolVersion) {
-		return nil, fmt.Errorf("server speaks unsupported protocol version %q (client requested %q)", res.ProtocolVersion, cc.protoVersion())
+		return nil, fmt.Errorf("server speaks unsupported protocol version %q (client requested %q)", res.ProtocolVersion, LatestLegacyProtocolVersion)
 	}
-	return &res, nil
+	version := res.ProtocolVersion
+	if version == ProtocolVersion20260728 {
+		version = "" // a handshake cannot negotiate it; stay in the legacy shape
+	}
+	cc.negotiated(version, info)
+	return res, nil
 }
 
-func (cc clientCore) NotifyInitialized(ctx context.Context) error {
-	return cc.c.notify(ctx, "notifications/initialized", nil)
-}
-
-func (cc clientCore) ListTools(ctx context.Context) ([]Tool, error) {
+// discover probes for a 2026-07-28 server.
+func (cc *clientCore) discover(ctx context.Context, info map[string]string) (*InitializeResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, discoverTimeout)
+	defer cancel()
 	var res struct {
-		Tools []Tool `json:"tools"`
+		SupportedVersions []string `json:"supportedVersions"`
+		Instructions      string   `json:"instructions"`
+		Meta              struct {
+			ServerInfo ServerInfo `json:"io.modelcontextprotocol/serverInfo"`
+		} `json:"_meta"`
 	}
-	if err := cc.c.call(ctx, "tools/list", map[string]any{}, &res); err != nil {
+	if err := cc.send(ctx, ProtocolVersion20260728, info, "server/discover", map[string]any{}, nil, &res); err != nil {
 		return nil, err
 	}
-	return res.Tools, nil
+	if !containsString(res.SupportedVersions, ProtocolVersion20260728) {
+		return nil, fmt.Errorf("server does not support %s", ProtocolVersion20260728)
+	}
+	return &InitializeResult{
+		ProtocolVersion: ProtocolVersion20260728,
+		ServerInfo:      res.Meta.ServerInfo,
+		Instructions:    res.Instructions,
+	}, nil
 }
 
-func (cc clientCore) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
+func (cc *clientCore) NotifyInitialized(ctx context.Context) error {
+	cc.mu.RLock()
+	version := cc.version
+	cc.mu.RUnlock()
+	if version == ProtocolVersion20260728 {
+		return nil
+	}
+	return cc.c.notify(ctx, outbound{method: "notifications/initialized", version: version})
+}
+
+// listAll follows nextCursor until the server runs out of pages.
+func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]T, error) {
+	all := []T{}
+	cursor := ""
+	seen := map[string]bool{}
+	for page := 0; page < maxListPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		var res map[string]json.RawMessage
+		if err := cc.request(ctx, method, params, nil, &res); err != nil {
+			return nil, err
+		}
+		var items []T
+		if raw, ok := res[key]; ok {
+			if err := json.Unmarshal(raw, &items); err != nil {
+				return nil, fmt.Errorf("decode result: %w", err)
+			}
+		}
+		all = append(all, items...)
+
+		cursor = ""
+		if raw, ok := res["nextCursor"]; ok {
+			if err := json.Unmarshal(raw, &cursor); err != nil {
+				return nil, fmt.Errorf("decode nextCursor: %w", err)
+			}
+		}
+		if cursor == "" {
+			return all, nil
+		}
+		if seen[cursor] {
+			return nil, fmt.Errorf("%s: server repeated a pagination cursor", method)
+		}
+		seen[cursor] = true
+	}
+	return nil, fmt.Errorf("%s: more than %d pages", method, maxListPages)
+}
+
+func (cc *clientCore) ListTools(ctx context.Context) ([]Tool, error) {
+	tools, err := listAll[Tool](ctx, cc, "tools/list", "tools")
+	if err != nil {
+		return nil, err
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if !cc.mirrorsHeaders || cc.version != ProtocolVersion20260728 {
+		return tools, nil
+	}
+	valid := tools[:0]
+	cc.bindings = make(map[string][]paramHeader)
+	for _, t := range tools {
+		if t.paramHeaders, err = paramHeadersFromSchema(t.InputSchema); err != nil {
+			continue // the spec has clients drop tools with invalid annotations
+		}
+		if len(t.paramHeaders) > 0 {
+			cc.bindings[t.Name] = t.paramHeaders
+		}
+		valid = append(valid, t)
+	}
+	return valid, nil
+}
+
+func (cc *clientCore) toolBindings(name string) []paramHeader {
+	cc.mu.RLock()
+	defer cc.mu.RUnlock()
+	return cc.bindings[name]
+}
+
+func (cc *clientCore) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	var res struct {
 		Content []struct {
 			Text string `json:"text"`
 		} `json:"content"`
 		IsError bool `json:"isError"`
 	}
-	if err := cc.c.call(ctx, "tools/call", rpcWireParams{Name: name, Arguments: args}, &res); err != nil {
+	params := map[string]any{"name": name}
+	if len(args) > 0 {
+		params["arguments"] = args
+	}
+	bindings := cc.toolBindings(name)
+	err := cc.request(ctx, "tools/call", params, bindings, &res)
+	var re *RPCError
+	if cc.mirrorsHeaders && errors.As(err, &re) && re.Code == ErrCodeHeaderMismatch {
+		// The tool's header annotations are unknown or stale. The call was
+		// refused before it ran, so refresh them and try once more.
+		if _, lerr := cc.ListTools(ctx); lerr == nil {
+			if fresh := cc.toolBindings(name); !reflect.DeepEqual(fresh, bindings) {
+				err = cc.request(ctx, "tools/call", params, fresh, &res)
+			}
+		}
+	}
+	if err != nil {
 		return "", err
 	}
 	var sb strings.Builder
@@ -156,23 +364,17 @@ func (cc clientCore) CallTool(ctx context.Context, name string, args map[string]
 	return sb.String(), nil
 }
 
-func (cc clientCore) ListResources(ctx context.Context) ([]Resource, error) {
-	var res struct {
-		Resources []Resource `json:"resources"`
-	}
-	if err := cc.c.call(ctx, "resources/list", map[string]any{}, &res); err != nil {
-		return nil, err
-	}
-	return res.Resources, nil
+func (cc *clientCore) ListResources(ctx context.Context) ([]Resource, error) {
+	return listAll[Resource](ctx, cc, "resources/list", "resources")
 }
 
-func (cc clientCore) ReadResource(ctx context.Context, uri string) (string, error) {
+func (cc *clientCore) ReadResource(ctx context.Context, uri string) (string, error) {
 	var res struct {
 		Contents []struct {
 			Text string `json:"text"`
 		} `json:"contents"`
 	}
-	if err := cc.c.call(ctx, "resources/read", rpcWireParams{URI: uri}, &res); err != nil {
+	if err := cc.request(ctx, "resources/read", map[string]any{"uri": uri}, nil, &res); err != nil {
 		return "", err
 	}
 	if len(res.Contents) == 0 {
@@ -181,21 +383,19 @@ func (cc clientCore) ReadResource(ctx context.Context, uri string) (string, erro
 	return res.Contents[0].Text, nil
 }
 
-func (cc clientCore) ListPrompts(ctx context.Context) ([]Prompt, error) {
-	var res struct {
-		Prompts []Prompt `json:"prompts"`
-	}
-	if err := cc.c.call(ctx, "prompts/list", map[string]any{}, &res); err != nil {
-		return nil, err
-	}
-	return res.Prompts, nil
+func (cc *clientCore) ListPrompts(ctx context.Context) ([]Prompt, error) {
+	return listAll[Prompt](ctx, cc, "prompts/list", "prompts")
 }
 
-func (cc clientCore) GetPrompt(ctx context.Context, name string, args map[string]any) ([]PromptMessage, error) {
+func (cc *clientCore) GetPrompt(ctx context.Context, name string, args map[string]any) ([]PromptMessage, error) {
 	var res struct {
 		Messages []PromptMessage `json:"messages"`
 	}
-	if err := cc.c.call(ctx, "prompts/get", rpcWireParams{Name: name, Arguments: args}, &res); err != nil {
+	params := map[string]any{"name": name}
+	if len(args) > 0 {
+		params["arguments"] = args
+	}
+	if err := cc.request(ctx, "prompts/get", params, nil, &res); err != nil {
 		return nil, err
 	}
 	return res.Messages, nil
@@ -208,15 +408,20 @@ func (cc clientCore) GetPrompt(ctx context.Context, name string, args map[string
 const MaxResponseBytes int64 = 64 << 20 // 64 MiB
 
 // HTTPClient is a Client over the MCP Streamable HTTP transport.
+//
+// Redirects are followed only within the server's own origin and only if
+// they keep the request method; tool arguments and credentials are never
+// forwarded to another host.
 type HTTPClient struct {
 	url    string
 	token  string
 	http   *http.Client
-	core   clientCore
+	core   *clientCore
 	nextID int64
 	mu     sync.Mutex
 
 	authProvider func() string
+	sessionID    string // assigned by a stateful legacy server
 }
 
 // NewHTTPClient returns a Client posting JSON-RPC messages to url.
@@ -228,9 +433,38 @@ func NewHTTPClient(url string) *HTTPClient {
 // with `Authorization: Bearer <token>`. Prefer this over embedding
 // credentials in the URL — URLs leak into logs and error messages.
 func NewHTTPClientWithToken(url, token string) *HTTPClient {
-	hc := &HTTPClient{url: url, token: token, http: &http.Client{}}
-	hc.core = clientMethods(hc, func() string { return ClientProtocolVersion })
+	hc := &HTTPClient{url: url, token: token, http: &http.Client{CheckRedirect: checkRedirect}}
+	hc.core = &clientCore{c: hc, mirrorsHeaders: true}
 	return hc
+}
+
+// checkRedirect allows a redirect that keeps the method and stays on the
+// same origin, or upgrades it from http to https on the default ports.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	prev := via[len(via)-1]
+	from, to := prev.URL, req.URL
+	upgrade := from.Scheme == "http" && to.Scheme == "https" &&
+		defaultPort(from) == "80" && defaultPort(to) == "443"
+	switch {
+	case len(via) >= 10:
+		return errors.New("stopped after 10 redirects")
+	case req.Method != prev.Method:
+		return errors.New("refusing redirect that changes the request method")
+	case !strings.EqualFold(from.Hostname(), to.Hostname()),
+		!upgrade && (from.Scheme != to.Scheme || defaultPort(from) != defaultPort(to)):
+		return errors.New("refusing redirect to another origin")
+	}
+	return nil
+}
+
+func defaultPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 // ErrUnauthorized is matched by errors.Is for any *AuthError.
@@ -334,89 +568,160 @@ func (c *HTTPClient) setAuth(h http.Header) {
 	}
 }
 
-func (c *HTTPClient) call(ctx context.Context, method string, params any, out any) error {
+// post sends one message and returns the raw HTTP response.
+func (c *HTTPClient) post(ctx context.Context, msg outbound, id *int64) (*http.Response, error) {
+	payload, err := msg.encode(id)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if msg.version == ProtocolVersion20260728 {
+		if err := setRequestHeaders(req.Header, msg.method, msg.params, msg.bindings); err != nil {
+			return nil, err
+		}
+	} else {
+		if msg.version != "" {
+			req.Header.Set(headerProtocolVersion, msg.version)
+		}
+		c.mu.Lock()
+		session := c.sessionID
+		c.mu.Unlock()
+		if session != "" && msg.method != "initialize" {
+			req.Header.Set(headerSessionID, session)
+		}
+	}
+	c.setAuth(req.Header)
+	return c.http.Do(req)
+}
+
+func (c *HTTPClient) call(ctx context.Context, msg outbound, out any) error {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
 	c.mu.Unlock()
 
-	payload, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": id, "method": method, "params": params,
-	})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	c.setAuth(req.Header)
-	resp, err := c.http.Do(req)
+	resp, err := c.post(ctx, msg, &id)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusAccepted:
+		return fmt.Errorf("unexpected 202 for request %q", msg.method)
+	default:
+		return errorFromStatus(resp)
+	}
+
+	var body []byte
+	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == "text/event-stream" {
+		body, err = readSSEResponse(resp.Body, id)
+	} else if body, err = readCapped(resp.Body, MaxResponseBytes); err == nil && json.Valid(body) && !isResponseTo(body, id) {
+		err = errors.New("response does not match the request id")
+	}
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusAccepted {
-		return fmt.Errorf("unexpected 202 for request %q", method)
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return newAuthError(resp.Header, body)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	// Handle both plain JSON and single-event SSE responses.
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		body = sseData(body)
+	if msg.method == "initialize" {
+		c.mu.Lock()
+		c.sessionID = resp.Header.Get(headerSessionID)
+		c.mu.Unlock()
 	}
 	return decodeRPCResponse(body, out)
 }
 
-func (c *HTTPClient) notify(ctx context.Context, method string, params any) error {
-	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	c.setAuth(req.Header)
-	resp, err := c.http.Do(req)
+func (c *HTTPClient) notify(ctx context.Context, msg outbound) error {
+	resp, err := c.post(ctx, msg, nil)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if resp.StatusCode == http.StatusUnauthorized {
-			return newAuthError(resp.Header, b)
+		err := errorFromStatus(resp)
+		if errors.Is(err, ErrUnauthorized) {
+			return err
 		}
-		return fmt.Errorf("notify %q: http %d: %s", method, resp.StatusCode, strings.TrimSpace(string(b)))
+		return fmt.Errorf("notify %q: %w", msg.method, err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.CopyN(io.Discard, resp.Body, 4096) // enough to reuse the connection
 	return nil
 }
 
-// sseData extracts the JSON payload of the first data: field. The space
-// after the colon is optional per the SSE spec.
-func sseData(body []byte) []byte {
-	for _, line := range strings.Split(string(body), "\n") {
-		d, ok := strings.CutPrefix(line, "data:")
-		if !ok {
+// errorFromStatus turns a non-2xx response into an AuthError, the JSON-RPC
+// error in its body (2026-07-28 pairs those with 4xx), or a plain error.
+func errorFromStatus(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return newAuthError(resp.Header, body)
+	}
+	var re *RPCError
+	if errors.As(decodeRPCResponse(body, nil), &re) {
+		return re
+	}
+	return fmt.Errorf("http %d: %s", resp.StatusCode, snippet(body))
+}
+
+// readCapped reads all of r, failing rather than truncating beyond max.
+func readCapped(r io.Reader, max int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err == nil && int64(len(body)) > max {
+		err = fmt.Errorf("response exceeds %d bytes", max)
+	}
+	return body, err
+}
+
+// isResponseTo reports whether body answers request id: a response rather
+// than a request or notification, carrying that id. An error may carry a
+// null id, when the server could not read the request's.
+func isResponseTo(body []byte, id int64) bool {
+	var env struct {
+		ID     json.RawMessage `json:"id"`
+		Method *string         `json:"method"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &env) != nil || env.Method != nil {
+		return false
+	}
+	if len(env.ID) == 0 || string(env.ID) == "null" {
+		return len(env.Error) > 0
+	}
+	return string(env.ID) == strconv.FormatInt(id, 10)
+}
+
+// readSSEResponse reads events until the one answering request id. The
+// server may send notifications on the stream first, and need not close it
+// afterwards.
+func readSSEResponse(r io.Reader, id int64) ([]byte, error) {
+	br := bufio.NewReader(io.LimitReader(r, MaxResponseBytes))
+	var data []byte
+	for {
+		line, err := readMessage(br, nil, 0)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		line = bytes.TrimRight(line, "\r\n")
+		if err == io.EOF || len(line) == 0 { // end of event
+			if len(data) > 0 && isResponseTo(data, id) {
+				return data, nil
+			}
+			if err == io.EOF {
+				return nil, errors.New("event stream ended without a response")
+			}
+			data = nil
 			continue
 		}
-		return []byte(strings.TrimSpace(d))
+		if d, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if data != nil {
+				data = append(data, '\n')
+			}
+			data = append(data, bytes.TrimPrefix(d, []byte(" "))...)
+		}
 	}
-	return body
 }
 
 func (c *HTTPClient) Initialize(ctx context.Context, name, version string) (*InitializeResult, error) {
@@ -443,7 +748,30 @@ func (c *HTTPClient) ListPrompts(ctx context.Context) ([]Prompt, error) {
 func (c *HTTPClient) GetPrompt(ctx context.Context, name string, args map[string]any) ([]PromptMessage, error) {
 	return c.core.GetPrompt(ctx, name, args)
 }
-func (c *HTTPClient) Close() error { return nil }
+
+// Close ends the session if a legacy server assigned one, on a best-effort
+// basis. Otherwise it is a no-op.
+func (c *HTTPClient) Close() error {
+	c.mu.Lock()
+	session := c.sessionID
+	c.sessionID = ""
+	c.mu.Unlock()
+	if session == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.url, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set(headerSessionID, session)
+	c.setAuth(req.Header)
+	if resp, err := c.http.Do(req); err == nil {
+		resp.Body.Close()
+	}
+	return nil
+}
 
 // --- stdio transport ---
 
@@ -451,21 +779,29 @@ func (c *HTTPClient) Close() error { return nil }
 // stdio (newline-delimited JSON-RPC) over its pipes.
 //
 // A single lifetime reader goroutine demultiplexes responses by JSON-RPC
-// id. A timed-out call does not desync the stream: its late response is
-// delivered to the abandoned channel (buffered, then discarded) and the
-// next call still receives its own response.
+// id. A timed-out call does not desync the stream: its late response matches
+// no pending call and is discarded, and the next call still receives its own.
 type StdioClient struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	core   clientCore
+	core   *clientCore
 	nextID int64
 	mu     sync.Mutex
 
 	pendingMu  sync.Mutex
-	pending    map[int64]chan []byte
+	pending    map[int64]chan stdioReply
 	closed     bool
 	readerDone chan struct{}
 }
+
+type stdioReply struct {
+	body []byte
+	err  error
+}
+
+// stdioCloseGrace is how long Close lets the subprocess exit on its own
+// after its stdin closes, before killing it.
+const stdioCloseGrace = 2 * time.Second
 
 // NewStdioClient starts the server binary at path (with optional args) and
 // connects over stdio.
@@ -485,123 +821,140 @@ func NewStdioClient(path string, args ...string) (*StdioClient, error) {
 	sc := &StdioClient{
 		cmd:        cmd,
 		stdin:      stdin,
-		pending:    make(map[int64]chan []byte),
+		pending:    make(map[int64]chan stdioReply),
 		readerDone: make(chan struct{}),
 	}
-	sc.core = clientMethods(sc, func() string { return ClientProtocolVersion })
+	sc.core = &clientCore{c: sc}
 	go sc.readLoop(stdout)
 	return sc, nil
 }
 
 // readLoop is the single lifetime reader. It matches each response to the
-// pending request id; unmatched responses (e.g. late replies to timed-out
-// calls) are discarded.
+// pending request id. Anything else is discarded: late replies to timed-out
+// calls, notifications, and the server's own requests, whose ids live in a
+// separate space and must not be mistaken for ours.
 func (c *StdioClient) readLoop(r io.Reader) {
 	defer close(c.readerDone)
 	br := bufio.NewReader(r)
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			var env struct {
-				ID *int64 `json:"id"`
-			}
-			if json.Unmarshal(line, &env) == nil && env.ID != nil {
-				c.pendingMu.Lock()
-				ch, ok := c.pending[*env.ID]
-				if ok {
-					delete(c.pending, *env.ID)
-				}
-				c.pendingMu.Unlock()
-				if ok {
-					ch <- line // buffered cap 1; never blocks
-				}
-			}
+		line, err := readMessage(br, nil, MaxResponseBytes)
+		if errors.Is(err, errMessageTooLarge) {
+			// Whose response it was is unknowable, so nobody keeps waiting.
+			c.failAllPending(fmt.Errorf("server sent a message over %d bytes", MaxResponseBytes))
+			continue
 		}
 		if err != nil {
-			c.failAllPending(err)
+			c.failAllPending(fmt.Errorf("stdio stream closed: %w", err))
 			return
 		}
+		var env struct {
+			ID     *int64  `json:"id"`
+			Method *string `json:"method"`
+		}
+		if json.Unmarshal(line, &env) != nil || env.ID == nil || env.Method != nil {
+			continue
+		}
+		if ch := c.takePending(*env.ID); ch != nil {
+			ch <- stdioReply{body: line} // buffered cap 1; never blocks
+		}
 	}
 }
 
-// failAllPending unblocks every waiting call when the stream dies.
+// takePending removes and returns the channel waiting on id, if any.
+func (c *StdioClient) takePending(id int64) chan stdioReply {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	ch := c.pending[id]
+	delete(c.pending, id)
+	return ch
+}
+
+// failAllPending unblocks every waiting call.
 func (c *StdioClient) failAllPending(err error) {
 	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
 	for id, ch := range c.pending {
 		delete(c.pending, id)
-		ch <- []byte(fmt.Sprintf(`{"error":{"code":-32000,"message":"stdio stream closed: %s"}}`, err))
+		ch <- stdioReply{err: err}
 	}
-	c.pendingMu.Unlock()
 }
 
-func (c *StdioClient) roundTrip(ctx context.Context, payload []byte, id *int64) ([]byte, error) {
+// write sends one line. A server that stops reading blocks the pipe, so the
+// write runs aside and ctx still bounds the caller. The pipe serializes
+// writes, so an abandoned one still completes as a whole line.
+func (c *StdioClient) write(ctx context.Context, payload []byte) error {
 	c.pendingMu.Lock()
-	if c.closed {
-		c.pendingMu.Unlock()
-		return nil, fmt.Errorf("client closed")
-	}
-	var ch chan []byte
-	if id != nil {
-		ch = make(chan []byte, 1)
-		c.pending[*id] = ch
-	}
+	closed := c.closed
 	c.pendingMu.Unlock()
-
-	if _, err := c.stdin.Write(append(payload, '\n')); err != nil {
-		if id != nil {
-			c.pendingMu.Lock()
-			delete(c.pending, *id)
-			c.pendingMu.Unlock()
-		}
-		return nil, fmt.Errorf("write: %w", err)
+	if closed {
+		return errors.New("client closed")
 	}
-	if id == nil {
-		return nil, nil // notification: no response expected
-	}
-
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.stdin.Write(append(payload, '\n'))
+		done <- err
+	}()
 	select {
-	case b := <-ch:
-		return b, nil
-	case <-ctx.Done():
-		// Leave the pending entry; the reader deletes and drains it when
-		// the late response arrives, so the stream stays in sync.
-		return nil, ctx.Err()
-	case <-c.readerDone:
-		// Stream died; any pending entry was already failed.
-		select {
-		case b := <-ch:
-			return b, nil
-		default:
-			return nil, fmt.Errorf("stdio stream closed")
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("write: %w", err)
 		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-func (c *StdioClient) call(ctx context.Context, method string, params any, out any) error {
+func (c *StdioClient) call(ctx context.Context, msg outbound, out any) error {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
 	c.mu.Unlock()
-	payload, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": id, "method": method, "params": params,
-	})
+	payload, err := msg.encode(&id)
 	if err != nil {
 		return err
 	}
-	body, err := c.roundTrip(ctx, payload, &id)
-	if err != nil {
+
+	ch := make(chan stdioReply, 1)
+	c.pendingMu.Lock()
+	c.pending[id] = ch
+	c.pendingMu.Unlock()
+	defer c.takePending(id)
+
+	if err := c.write(ctx, payload); err != nil {
 		return err
 	}
-	return decodeRPCResponse(body, out)
+	var reply stdioReply
+	select {
+	case reply = <-ch:
+	case <-ctx.Done():
+		if msg.method != "initialize" { // the one request that may not be cancelled
+			cancel := outbound{method: "notifications/cancelled", params: map[string]any{"requestId": id}}
+			if b, err := cancel.encode(nil); err == nil {
+				go func() { _, _ = c.stdin.Write(append(b, '\n')) }()
+			}
+		}
+		return ctx.Err()
+	case <-c.readerDone:
+		// The reader may have delivered just before it stopped.
+		select {
+		case reply = <-ch:
+		default:
+			reply.err = errors.New("stdio stream closed")
+		}
+	}
+	if reply.err != nil {
+		return reply.err
+	}
+	return decodeRPCResponse(reply.body, out)
 }
 
-func (c *StdioClient) notify(ctx context.Context, method string, params any) error {
-	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+func (c *StdioClient) notify(ctx context.Context, msg outbound) error {
+	payload, err := msg.encode(nil)
 	if err != nil {
 		return err
 	}
-	_, err = c.roundTrip(ctx, payload, nil)
-	return err
+	return c.write(ctx, payload)
 }
 
 func (c *StdioClient) Initialize(ctx context.Context, name, version string) (*InitializeResult, error) {
@@ -629,6 +982,8 @@ func (c *StdioClient) GetPrompt(ctx context.Context, name string, args map[strin
 	return c.core.GetPrompt(ctx, name, args)
 }
 
+// Close closes the subprocess's stdin, which ends a well-behaved server,
+// and kills it if it has not exited within a short grace period.
 func (c *StdioClient) Close() error {
 	c.pendingMu.Lock()
 	if c.closed {
@@ -639,13 +994,16 @@ func (c *StdioClient) Close() error {
 	c.closed = true
 	c.pendingMu.Unlock()
 
-	// Closing stdin makes the server's read loop EOF; the subprocess then
-	// exits and its pipes close, ending our reader goroutine.
 	_ = c.stdin.Close()
-	if c.cmd.Process != nil {
+	exited := make(chan error, 1)
+	go func() { exited <- c.cmd.Wait() }()
+	var err error
+	select {
+	case err = <-exited:
+	case <-time.After(stdioCloseGrace):
 		_ = c.cmd.Process.Kill()
+		err = <-exited
 	}
-	err := c.cmd.Wait()
-	<-c.readerDone // reader observes pipe close and drains pending calls
+	<-c.readerDone // Wait closed the pipe; the reader drains pending calls
 	return err
 }

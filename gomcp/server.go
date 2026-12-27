@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -79,8 +80,10 @@ type Server struct {
 	ReadTTLMs int64
 
 	// CacheScope is the SEP-2549 cache scope advertised on cacheable
-	// 2026-07-28 results. Empty selects "public". Use "private" when
-	// list or read results are caller-specific.
+	// 2026-07-28 results: "public" lets shared caches reuse a result across
+	// users, "private" does not. Empty selects "public", or "private" once
+	// HTTP authentication is configured, since results may then be
+	// caller-specific. Any other value is treated as "private".
 	CacheScope string
 
 	// authToken, when set, is the exact Bearer token required by the
@@ -116,8 +119,10 @@ func NewServer(name, version string) *Server {
 	}
 }
 
-// SetProtocolVersion overrides the default MCP protocol version returned
-// when a client does not request a specific supported revision.
+// SetProtocolVersion overrides the version initialize falls back to when a
+// client does not request a supported legacy revision. The default is
+// LatestLegacyProtocolVersion, and 2026-07-28 selects it too: that revision
+// has no initialize handshake to negotiate.
 func (s *Server) SetProtocolVersion(v string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,13 +189,24 @@ func (s *Server) SetProtectedResourceMetadata(meta map[string]any) {
 func (s *Server) SetAllowedOrigins(origins []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.allowedOrigins = origins
+	s.allowedOrigins = append([]string(nil), origins...)
 }
 
 // AddTool registers a tool with the server. Tools are callable functions
 // that the AI client can invoke with arguments. Safe to call concurrently
 // with request handling.
+//
+// A nil InputSchema is advertised as "an object with no declared properties".
+// Invalid x-mcp-header annotations are reported on stderr and not enforced;
+// conforming HTTP clients will refuse to use such a tool.
 func (s *Server) AddTool(tool Tool) {
+	if tool.InputSchema == nil {
+		tool.InputSchema = InputSchema{}
+	}
+	var err error
+	if tool.paramHeaders, err = paramHeadersFromSchema(tool.InputSchema); err != nil {
+		fmt.Fprintf(os.Stderr, "gomcp: tool %q: %v\n", tool.Name, err)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tools[tool.Name] = tool
@@ -250,10 +266,9 @@ func (s *Server) run(ctx context.Context, r io.Reader, w io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	encoder := json.NewEncoder(w)
 	br := bufio.NewReader(r)
-	// lineBuf is reused across messages. Handlers run synchronously before
-	// the next read, so nothing retains a reference to it across iterations.
+	// lineBuf is reused across messages. parseMessage copies what it keeps,
+	// so nothing retains a reference to it across iterations.
 	var lineBuf []byte
 
 	s.mu.RLock()
@@ -268,127 +283,136 @@ func (s *Server) run(ctx context.Context, r io.Reader, w io.Writer) error {
 			return err
 		}
 
+		var resp any
 		line, err := readMessage(br, lineBuf, maxReq)
-		if err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			if errors.Is(err, errMessageTooLarge) {
-				// Bad input never kills the loop: answer in-band and keep
-				// serving. The oversized line is unparseable by definition,
-				// so the response carries a null id.
-				if werr := encoder.Encode(NewJSONRPCError(nil, ErrCodeInvalidRequest,
-					fmt.Sprintf("Invalid Request: message exceeds maximum size of %d bytes", maxReq))); werr != nil {
-					return fmt.Errorf("write error response: %w", werr)
-				}
-				continue
-			}
+		switch {
+		case err == io.EOF:
+			return nil
+		case errors.Is(err, errMessageTooLarge):
+			// Bad input never kills the loop: answer in-band and keep
+			// serving. The oversized line is unparseable by definition,
+			// so the response carries a null id.
+			resp = tooLargeError(maxReq)
+		case err != nil:
 			return fmt.Errorf("read error: %w", err)
-		}
-		lineBuf = line[:0] // reclaim capacity for the next iteration
-
-		msg := bytes.TrimSpace(line)
-		if len(msg) == 0 {
-			continue // blank separator line
-		}
-
-		var req JSONRPCRequest
-		if derr := json.Unmarshal(msg, &req); derr != nil {
-			if werr := writeDecodeError(encoder, derr); werr != nil {
-				return fmt.Errorf("write error response: %w", werr)
-			}
-			continue
-		}
-
-		// Notifications have no ID — consume them (including the legacy
-		// initialized notice) and do not write a response.
-		if req.ID == nil {
-			s.handleNotification(req)
-			continue
-		}
-
-		if req.JSONRPC != "2.0" || req.Method == "" {
-			if werr := encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidRequest, "Invalid Request")); werr != nil {
-				return fmt.Errorf("write error response: %w", werr)
-			}
-			continue
-		}
-
-		// 2026-07-28 clients declare a version in params._meta. An
-		// unknown _meta version is a hard error except on server/discover,
-		// which is the compatibility probe that advertises what we speak.
-		// The legacy initialize.protocolVersion field is negotiated, not
-		// rejected — older clients send whatever they speak and expect a
-		// successful handshake back.
-		if req.Method != "server/discover" {
-			if ver := metaProtocolVersion(req.Params); ver != "" && !isSupportedProtocolVersion(ver) {
-				if werr := encoder.Encode(unsupportedVersionError(req.ID, ver)); werr != nil {
-					return fmt.Errorf("write error response: %w", werr)
-				}
-				continue
-			}
-		}
-
-		var respErr error
-		switch req.Method {
-		case "initialize":
-			respErr = s.handleInitialize(req, encoder)
-		case "initialized", "notifications/initialized":
-			// A client that attaches an id to the initialized notice
-			// is treating it as a request — answer so it is not left
-			// hanging. The notice itself is still recorded.
-			s.handleNotification(req)
-			respErr = encoder.Encode(JSONRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result:  emptyObject{},
-			})
-		case "notifications/cancelled":
-			// Sequential dispatch: the named request has already
-			// finished by the time this line is read. Acknowledge
-			// so a mis-framed notice-with-id does not hang.
-			respErr = encoder.Encode(JSONRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result:  emptyObject{},
-			})
-		case "ping":
-			respErr = encoder.Encode(JSONRPCResponse{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result:  emptyObject{},
-			})
-		case "server/discover":
-			respErr = s.handleDiscover(req, encoder)
-		case "tools/list":
-			respErr = s.handleToolsList(ctx, req, encoder)
-		case "tools/call":
-			respErr = s.handleToolsCall(ctx, req, encoder)
-		case "resources/list":
-			respErr = s.handleResourcesList(req, encoder)
-		case "resources/read":
-			respErr = s.handleResourcesRead(ctx, req, encoder)
-		case "resources/templates/list":
-			respErr = s.handleResourceTemplatesList(req, encoder)
-		case "prompts/list":
-			respErr = s.handlePromptsList(req, encoder)
-		case "prompts/get":
-			respErr = s.handlePromptsGet(ctx, req, encoder)
 		default:
-			errResp := NewJSONRPCError(req.ID, ErrCodeMethodNotFound, fmt.Sprintf("Method not found: %s", req.Method))
-			if err := encoder.Encode(errResp); err != nil {
-				return fmt.Errorf("write error response: %w", err)
+			lineBuf = line[:0] // reclaim capacity for the next iteration
+			msg := bytes.TrimSpace(line)
+			if len(msg) == 0 {
+				continue // blank separator line
 			}
+			resp = s.handleMessage(ctx, msg)
 		}
-
-		if respErr != nil {
-			return respErr
+		if resp == nil {
+			continue
+		}
+		if _, err := w.Write(append(encodeResponse(resp), '\n')); err != nil {
+			return fmt.Errorf("write response: %w", err)
 		}
 	}
 }
 
-func (s *Server) handleNotification(req JSONRPCRequest) {
-	switch req.Method {
+// handleMessage serves one inbound message and returns the response to send,
+// or nil when the message must not be answered.
+func (s *Server) handleMessage(ctx context.Context, msg []byte) any {
+	req, perr := parseMessage(msg)
+	if perr != nil {
+		return perr
+	}
+	if req == nil {
+		return nil
+	}
+	eerr := req.checkEnvelope()
+	if req.isNotification() {
+		s.handleNotification(req.method)
+		return nil
+	}
+	if eerr != nil {
+		return eerr
+	}
+	return s.dispatch(ctx, req)
+}
+
+// dispatch runs one validated request and returns its response: a
+// JSONRPCResponse or a *JSONRPCError.
+func (s *Server) dispatch(ctx context.Context, req *request) any {
+	var result any
+	var rerr *JSONRPCError
+	switch req.method {
+	case "server/discover":
+		result = s.handleDiscover()
+	case "tools/list":
+		result, rerr = s.handleToolsList(req)
+	case "tools/call":
+		result, rerr = s.handleToolsCall(ctx, req)
+	case "resources/list":
+		result, rerr = s.handleResourcesList(req)
+	case "resources/read":
+		result, rerr = s.handleResourcesRead(ctx, req)
+	case "resources/templates/list":
+		result = s.handleResourceTemplatesList(req)
+	case "prompts/list":
+		result, rerr = s.handlePromptsList(req)
+	case "prompts/get":
+		result, rerr = s.handlePromptsGet(ctx, req)
+	default:
+		// 2026-07-28 removed the handshake, ping, and everything else below.
+		if !req.modern {
+			result = s.handleLegacy(req)
+		}
+		if result == nil {
+			rerr = NewJSONRPCError(req.respID(), ErrCodeMethodNotFound, fmt.Sprintf("Method not found: %s", req.method))
+		}
+	}
+	if rerr != nil {
+		return rerr
+	}
+	return JSONRPCResponse{JSONRPC: "2.0", ID: req.respID(), Result: result}
+}
+
+// handleLegacy serves the methods that exist only before 2026-07-28. It
+// returns nil for an unknown method.
+func (s *Server) handleLegacy(req *request) any {
+	switch req.method {
+	case "initialize":
+		return s.handleInitialize(req)
+	case "ping":
+		return emptyObject{}
+	case "initialized", "notifications/initialized", "notifications/cancelled":
+		// A client that attaches an id to a notice is treating it as a
+		// request, so answer it rather than leave it hanging. For
+		// cancelled, sequential dispatch means the named request has
+		// already finished by the time this line is read.
+		s.handleNotification(req.method)
+		return emptyObject{}
+	}
+	return nil
+}
+
+// encodeResponse marshals a response. A result that cannot be encoded (a
+// handler or registration supplied something with no JSON form) becomes an
+// internal error instead of taking the server down.
+func encodeResponse(resp any) []byte {
+	b, err := json.Marshal(resp)
+	if err == nil {
+		return b
+	}
+	var id any
+	if r, ok := resp.(JSONRPCResponse); ok {
+		id = r.ID
+	}
+	fmt.Fprintf(os.Stderr, "gomcp: cannot encode response: %v\n", err)
+	b, _ = json.Marshal(NewJSONRPCError(id, ErrCodeInternal, "Internal error: response could not be encoded"))
+	return b
+}
+
+func tooLargeError(max int64) *JSONRPCError {
+	return NewJSONRPCError(nil, ErrCodeInvalidRequest,
+		fmt.Sprintf("Invalid Request: message exceeds maximum size of %d bytes", max))
+}
+
+func (s *Server) handleNotification(method string) {
+	switch method {
 	case "initialized", "notifications/initialized":
 		s.mu.Lock()
 		s.initialized = true
@@ -441,19 +465,6 @@ func readMessage(br *bufio.Reader, buf []byte, max int64) ([]byte, error) {
 	}
 }
 
-// writeDecodeError answers an unparseable inbound line per JSON-RPC 2.0:
-// -32700 (Parse error) for broken JSON, -32600 (Invalid Request) for
-// well-formed JSON that cannot be a Request object. The id is null — the
-// request was never understood, so there is nothing to correlate against.
-func writeDecodeError(encoder *json.Encoder, derr error) error {
-	code, message := ErrCodeParse, "Parse error"
-	var typeErr *json.UnmarshalTypeError
-	if errors.As(derr, &typeErr) {
-		code, message = ErrCodeInvalidRequest, "Invalid Request"
-	}
-	return encoder.Encode(NewJSONRPCError(nil, code, message))
-}
-
 func (s *Server) snapshotInfo() (name, version, proto, instructions string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -467,12 +478,12 @@ func (s *Server) resultMeta() *resultMeta {
 
 func (s *Server) cacheScope() string {
 	s.mu.RLock()
-	scope := s.CacheScope
-	s.mu.RUnlock()
-	if scope == cacheScopePrivate {
-		return cacheScopePrivate
+	defer s.mu.RUnlock()
+	authenticated := s.authFunc != nil || s.authToken != ""
+	if s.CacheScope == cacheScopePublic || s.CacheScope == "" && !authenticated {
+		return cacheScopePublic
 	}
-	return cacheScopePublic
+	return cacheScopePrivate
 }
 
 func (s *Server) listTTL() int64 {
@@ -505,16 +516,16 @@ func (s *Server) listPageSize() int {
 
 // decorateCacheable fills 2026-07-28 cache / resultType / _meta fields.
 // Legacy clients keep the pre-2026 shape (all of these stay empty/nil).
-func (s *Server) decorateCacheable(params json.RawMessage, ttl int64) (resultType string, ttlMs *int64, scope string, meta *resultMeta) {
-	if !speaks2026(params) {
+func (s *Server) decorateCacheable(req *request, ttl int64) (resultType string, ttlMs *int64, scope string, meta *resultMeta) {
+	if !req.modern {
 		return "", nil, "", nil
 	}
 	t := ttl
 	return resultTypeComplete, &t, s.cacheScope(), s.resultMeta()
 }
 
-func (s *Server) decorateResult(params json.RawMessage) (resultType string, meta *resultMeta) {
-	if !speaks2026(params) {
+func (s *Server) decorateResult(req *request) (resultType string, meta *resultMeta) {
+	if !req.modern {
 		return "", nil
 	}
 	return resultTypeComplete, s.resultMeta()
@@ -544,163 +555,127 @@ func (s *Server) handlerContext(parent context.Context, override time.Duration) 
 }
 
 // handleInitialize responds to the legacy MCP initialize handshake.
-// 2026-07-28 made this optional; it is kept so existing clients continue
-// to connect. The client's protocolVersion is echoed when we support it.
-func (s *Server) handleInitialize(req JSONRPCRequest, encoder *json.Encoder) error {
-	var params struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	_ = json.Unmarshal(req.Params, &params)
+// 2026-07-28 removed it; it is kept so existing clients continue to connect.
+// The client's protocolVersion is echoed when we support it.
+func (s *Server) handleInitialize(req *request) any {
+	requested, _ := req.str("protocolVersion") // a malformed version negotiates like an unknown one
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.initialized = true
-	fallback := s.protocolVer
-	name := s.name
-	version := s.version
-	instructions := s.instructions
-	s.mu.Unlock()
-
-	ver := negotiateProtocolVersion(params.ProtocolVersion, fallback)
-
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: initializeResult{
-			ProtocolVersion: ver,
-			ServerInfo: serverInfo{
-				Name:    name,
-				Version: version,
-			},
-			Capabilities: s.capabilities(),
-			Instructions: instructions,
-		},
+	return initializeResult{
+		ProtocolVersion: negotiateProtocolVersion(requested, s.protocolVer),
+		ServerInfo:      serverInfo{Name: s.name, Version: s.version},
+		Capabilities:    s.capabilities(),
+		Instructions:    s.instructions,
 	}
-	return encoder.Encode(resp)
 }
 
 // handleDiscover responds to server/discover (2026-07-28). Always succeeds:
 // this is the stdio backward-compatibility probe and must not reject a
 // client that has not yet chosen a version.
-func (s *Server) handleDiscover(req JSONRPCRequest, encoder *json.Encoder) error {
+func (s *Server) handleDiscover() any {
 	_, _, _, instructions := s.snapshotInfo()
-	ttl := s.listTTL()
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: discoverResult{
-			ResultType:        resultTypeComplete,
-			SupportedVersions: append([]string(nil), SupportedProtocolVersions...),
-			Capabilities:      s.capabilities(),
-			Instructions:      instructions,
-			TTLMs:             ttl,
-			CacheScope:        s.cacheScope(),
-			Meta:              *s.resultMeta(),
-		},
+	return discoverResult{
+		ResultType:        resultTypeComplete,
+		SupportedVersions: append([]string(nil), SupportedProtocolVersions...),
+		Capabilities:      s.capabilities(),
+		Instructions:      instructions,
+		TTLMs:             s.listTTL(),
+		CacheScope:        s.cacheScope(),
+		Meta:              *s.resultMeta(),
 	}
-	return encoder.Encode(resp)
+}
+
+// listPage returns the requested page of a registry, ordered by key.
+func listPage[T any](s *Server, req *request, registry map[string]T, key func(T) string) (page []T, next string, rerr *JSONRPCError) {
+	s.mu.RLock()
+	items := make([]T, 0, len(registry))
+	for _, item := range registry {
+		items = append(items, item)
+	}
+	s.mu.RUnlock()
+	sort.Slice(items, func(i, j int) bool { return key(items[i]) < key(items[j]) })
+
+	cursor, err := req.str("cursor")
+	if err == nil {
+		page, next, err = paginate(items, cursor, s.listPageSize())
+	}
+	if err != nil {
+		return nil, "", NewJSONRPCError(req.respID(), ErrCodeInvalidParams, "Invalid cursor")
+	}
+	return page, next, nil
 }
 
 // handleToolsList returns metadata for all registered tools.
-func (s *Server) handleToolsList(ctx context.Context, req JSONRPCRequest, encoder *json.Encoder) error {
-	_ = ctx
-	s.mu.RLock()
-	toolList := make([]Tool, 0, len(s.tools))
-	for _, tool := range s.tools {
-		toolList = append(toolList, tool)
+func (s *Server) handleToolsList(req *request) (any, *JSONRPCError) {
+	page, next, rerr := listPage(s, req, s.tools, func(t Tool) string { return t.Name })
+	if rerr != nil {
+		return nil, rerr
 	}
-	s.mu.RUnlock()
-
-	sort.Slice(toolList, func(i, j int) bool { return toolList[i].Name < toolList[j].Name })
-
-	page, next, err := paginate(toolList, cursorFromParams(req.Params), s.listPageSize())
-	if err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, "Invalid cursor"))
-	}
-
-	rt, ttl, scope, meta := s.decorateCacheable(req.Params, s.listTTL())
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: toolsListResult{
-			Tools:      page,
-			NextCursor: next,
-			ResultType: rt,
-			TTLMs:      ttl,
-			CacheScope: scope,
-			Meta:       meta,
-		},
-	}
-	return encoder.Encode(resp)
-}
-
-// toolsCallParams is deserialized from a tools/call request.
-type toolsCallParams struct {
-	Name      string         `json:"name"`
-	Arguments map[string]any `json:"arguments"`
+	rt, ttl, scope, meta := s.decorateCacheable(req, s.listTTL())
+	return toolsListResult{
+		Tools:      page,
+		NextCursor: next,
+		ResultType: rt,
+		TTLMs:      ttl,
+		CacheScope: scope,
+		Meta:       meta,
+	}, nil
 }
 
 // handleToolsCall dispatches a tool call to the registered handler.
-func (s *Server) handleToolsCall(ctx context.Context, req JSONRPCRequest, encoder *json.Encoder) error {
-	var params toolsCallParams
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, "Invalid params"))
+func (s *Server) handleToolsCall(ctx context.Context, req *request) (any, *JSONRPCError) {
+	invalid := func(msg string) (any, *JSONRPCError) {
+		return nil, NewJSONRPCError(req.respID(), ErrCodeInvalidParams, msg)
 	}
-	if params.Arguments == nil {
-		params.Arguments = map[string]any{}
+	if req.params == nil {
+		return invalid("Invalid params")
+	}
+	name, err := req.str("name")
+	if err != nil {
+		return invalid("Invalid params: " + err.Error())
+	}
+	args, err := req.arguments()
+	if err != nil {
+		return invalid("Invalid params: " + err.Error())
 	}
 
 	s.mu.RLock()
-	tool, ok := s.tools[params.Name]
+	tool, ok := s.tools[name]
 	s.mu.RUnlock()
+	rt, meta := s.decorateResult(req)
+	res := toolCallResult{ResultType: rt, Meta: meta}
 	if !ok {
-		// Return in-band error per MCP convention (kept for compatibility
-		// with existing clients; 2026 also allows -32602 here).
-		rt, meta := s.decorateResult(req.Params)
-		resp := JSONRPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: toolCallResult{
-				Content: []textContent{
-					{Type: "text", Text: fmt.Sprintf("Unknown tool: %s", params.Name)},
-				},
-				IsError:    true,
-				ResultType: rt,
-				Meta:       meta,
-			},
+		msg := fmt.Sprintf("Unknown tool: %s", name)
+		if req.modern {
+			return invalid(msg)
 		}
-		return encoder.Encode(resp)
+		// Legacy clients of this library expect an in-band error.
+		res.IsError = true
+		res.Content = []textContent{{Type: "text", Text: msg}}
+		return res, nil
 	}
 
-	result, err := s.invokeTool(ctx, tool, params.Arguments)
-	rt, meta := s.decorateResult(req.Params)
+	text, err := s.invokeTool(ctx, tool, args)
 	if err != nil {
-		resp := JSONRPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: toolCallResult{
-				Content: []textContent{
-					{Type: "text", Text: fmt.Sprintf("Error: %v", err)},
-				},
-				IsError:    true,
-				ResultType: rt,
-				Meta:       meta,
-			},
-		}
-		return encoder.Encode(resp)
+		res.IsError = true
+		text = fmt.Sprintf("Error: %v", err)
+	} else if tool.OutputSchema != nil {
+		res.StructuredContent = structuredContent(text, req.modern)
 	}
+	res.Content = []textContent{{Type: "text", Text: text}}
+	return res, nil
+}
 
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: toolCallResult{
-			Content: []textContent{
-				{Type: "text", Text: result},
-			},
-			ResultType: rt,
-			Meta:       meta,
-		},
+// structuredContent returns a tool's text output as structured content if it
+// is JSON. Before 2026-07-28 only an object was allowed.
+func structuredContent(text string, modern bool) json.RawMessage {
+	text = strings.TrimSpace(text)
+	if !json.Valid([]byte(text)) || !modern && text[0] != '{' {
+		return nil
 	}
-	return encoder.Encode(resp)
+	return json.RawMessage(text)
 }
 
 func (s *Server) invokeTool(ctx context.Context, tool Tool, args map[string]any) (result string, err error) {
@@ -713,99 +688,72 @@ func (s *Server) invokeTool(ctx context.Context, tool Tool, args map[string]any)
 	if tool.Handler == nil {
 		return "", fmt.Errorf("tool has no handler")
 	}
+	if schema, ok := tool.InputSchema.(InputSchema); ok {
+		// Reported in-band, so the model can correct the call and retry.
+		if err := schema.validate(args); err != nil {
+			return "", err
+		}
+	}
 	hctx, cancel := s.handlerContext(ctx, tool.Timeout)
 	defer cancel()
 	return tool.Handler(hctx, args)
 }
 
 // handleResourcesList returns metadata for all registered resources.
-func (s *Server) handleResourcesList(req JSONRPCRequest, encoder *json.Encoder) error {
-	s.mu.RLock()
-	resourceList := make([]Resource, 0, len(s.resources))
-	for _, res := range s.resources {
-		resourceList = append(resourceList, res)
+func (s *Server) handleResourcesList(req *request) (any, *JSONRPCError) {
+	page, next, rerr := listPage(s, req, s.resources, func(r Resource) string { return r.URI })
+	if rerr != nil {
+		return nil, rerr
 	}
-	s.mu.RUnlock()
-
-	sort.Slice(resourceList, func(i, j int) bool { return resourceList[i].URI < resourceList[j].URI })
-
-	page, next, err := paginate(resourceList, cursorFromParams(req.Params), s.listPageSize())
-	if err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, "Invalid cursor"))
-	}
-
-	rt, ttl, scope, meta := s.decorateCacheable(req.Params, s.listTTL())
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: resourcesListResult{
-			Resources:  page,
-			NextCursor: next,
-			ResultType: rt,
-			TTLMs:      ttl,
-			CacheScope: scope,
-			Meta:       meta,
-		},
-	}
-	return encoder.Encode(resp)
+	rt, ttl, scope, meta := s.decorateCacheable(req, s.listTTL())
+	return resourcesListResult{
+		Resources:  page,
+		NextCursor: next,
+		ResultType: rt,
+		TTLMs:      ttl,
+		CacheScope: scope,
+		Meta:       meta,
+	}, nil
 }
 
-func (s *Server) handleResourceTemplatesList(req JSONRPCRequest, encoder *json.Encoder) error {
-	rt, ttl, scope, meta := s.decorateCacheable(req.Params, s.listTTL())
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: resourceTemplatesListResult{
-			ResourceTemplates: []resourceTemplate{},
-			ResultType:        rt,
-			TTLMs:             ttl,
-			CacheScope:        scope,
-			Meta:              meta,
-		},
+func (s *Server) handleResourceTemplatesList(req *request) any {
+	rt, ttl, scope, meta := s.decorateCacheable(req, s.listTTL())
+	return resourceTemplatesListResult{
+		ResourceTemplates: []resourceTemplate{},
+		ResultType:        rt,
+		TTLMs:             ttl,
+		CacheScope:        scope,
+		Meta:              meta,
 	}
-	return encoder.Encode(resp)
 }
 
 // handleResourcesRead reads a registered resource by URI and returns its content.
-func (s *Server) handleResourcesRead(ctx context.Context, req JSONRPCRequest, encoder *json.Encoder) error {
-	var params struct {
-		URI string `json:"uri"`
-	}
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, "Invalid params"))
+func (s *Server) handleResourcesRead(ctx context.Context, req *request) (any, *JSONRPCError) {
+	uri, err := req.str("uri")
+	if err != nil || req.params == nil {
+		return nil, NewJSONRPCError(req.respID(), ErrCodeInvalidParams, "Invalid params")
 	}
 
 	s.mu.RLock()
-	res, ok := s.resources[params.URI]
+	res, ok := s.resources[uri]
 	s.mu.RUnlock()
 	if !ok {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, fmt.Sprintf("Unknown resource: %s", params.URI)))
+		return nil, NewJSONRPCError(req.respID(), ErrCodeInvalidParams, fmt.Sprintf("Unknown resource: %s", uri))
 	}
 
 	content, err := s.invokeResource(ctx, res)
 	if err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeApplication, err.Error()))
+		return nil, NewJSONRPCError(req.respID(), ErrCodeApplication, err.Error())
 	}
 
-	rt, ttl, scope, meta := s.decorateCacheable(req.Params, s.readTTL())
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: resourcesReadResult{
-			Contents: []resourceContent{
-				{
-					URI:      res.URI,
-					MimeType: res.MimeType,
-					Text:     content,
-				},
-			},
-			ResultType: rt,
-			TTLMs:      ttl,
-			CacheScope: scope,
-			Meta:       meta,
-		},
-	}
-	return encoder.Encode(resp)
+	rt, ttl, scope, meta := s.decorateCacheable(req, s.readTTL())
+	return resourcesReadResult{
+		Contents:   []resourceContent{{URI: res.URI, MimeType: res.MimeType, Text: content}},
+		ResultType: rt,
+		TTLMs:      ttl,
+		CacheScope: scope,
+		Meta:       meta,
+	}, nil
 }
 
 func (s *Server) invokeResource(ctx context.Context, res Resource) (content string, err error) {
@@ -824,73 +772,64 @@ func (s *Server) invokeResource(ctx context.Context, res Resource) (content stri
 }
 
 // handlePromptsList returns metadata for all registered prompts.
-func (s *Server) handlePromptsList(req JSONRPCRequest, encoder *json.Encoder) error {
-	s.mu.RLock()
-	promptList := make([]Prompt, 0, len(s.prompts))
-	for _, p := range s.prompts {
-		promptList = append(promptList, p)
+func (s *Server) handlePromptsList(req *request) (any, *JSONRPCError) {
+	page, next, rerr := listPage(s, req, s.prompts, func(p Prompt) string { return p.Name })
+	if rerr != nil {
+		return nil, rerr
 	}
-	s.mu.RUnlock()
-
-	sort.Slice(promptList, func(i, j int) bool { return promptList[i].Name < promptList[j].Name })
-
-	page, next, err := paginate(promptList, cursorFromParams(req.Params), s.listPageSize())
-	if err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, "Invalid cursor"))
-	}
-
-	rt, ttl, scope, meta := s.decorateCacheable(req.Params, s.listTTL())
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: promptsListResult{
-			Prompts:    page,
-			NextCursor: next,
-			ResultType: rt,
-			TTLMs:      ttl,
-			CacheScope: scope,
-			Meta:       meta,
-		},
-	}
-	return encoder.Encode(resp)
+	rt, ttl, scope, meta := s.decorateCacheable(req, s.listTTL())
+	return promptsListResult{
+		Prompts:    page,
+		NextCursor: next,
+		ResultType: rt,
+		TTLMs:      ttl,
+		CacheScope: scope,
+		Meta:       meta,
+	}, nil
 }
 
 // handlePromptsGet builds and returns a prompt from the registered handler.
-func (s *Server) handlePromptsGet(ctx context.Context, req JSONRPCRequest, encoder *json.Encoder) error {
-	var params struct {
-		Name      string         `json:"name"`
-		Arguments map[string]any `json:"arguments"`
+func (s *Server) handlePromptsGet(ctx context.Context, req *request) (any, *JSONRPCError) {
+	invalid := func(msg string) (any, *JSONRPCError) {
+		return nil, NewJSONRPCError(req.respID(), ErrCodeInvalidParams, msg)
 	}
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, "Invalid params"))
+	name, err := req.str("name")
+	if err != nil || req.params == nil {
+		return invalid("Invalid params")
 	}
-	if params.Arguments == nil {
-		params.Arguments = map[string]any{}
+	args, err := req.arguments()
+	if err != nil {
+		return invalid("Invalid params: " + err.Error())
 	}
 
 	s.mu.RLock()
-	prompt, ok := s.prompts[params.Name]
+	prompt, ok := s.prompts[name]
 	s.mu.RUnlock()
 	if !ok {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeInvalidParams, fmt.Sprintf("Unknown prompt: %s", params.Name)))
+		return invalid(fmt.Sprintf("Unknown prompt: %s", name))
+	}
+	for _, a := range prompt.Arguments {
+		if a.Required && args[a.Name] == nil {
+			return invalid(fmt.Sprintf("Invalid params: missing required argument %q", a.Name))
+		}
 	}
 
-	messages, err := s.invokePrompt(ctx, prompt, params.Arguments)
+	messages, err := s.invokePrompt(ctx, prompt, args)
 	if err != nil {
-		return encoder.Encode(NewJSONRPCError(req.ID, ErrCodeApplication, err.Error()))
+		return nil, NewJSONRPCError(req.respID(), ErrCodeApplication, err.Error())
+	}
+	// On the wire, content is always a content block. Copy before
+	// converting: the handler may hand out a shared slice.
+	wire := make([]PromptMessage, len(messages))
+	for i, m := range messages {
+		if text, ok := m.Content.(string); ok {
+			m.Content = NewTextContent(text)
+		}
+		wire[i] = m
 	}
 
-	rt, meta := s.decorateResult(req.Params)
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: promptsGetResult{
-			Messages:   messages,
-			ResultType: rt,
-			Meta:       meta,
-		},
-	}
-	return encoder.Encode(resp)
+	rt, meta := s.decorateResult(req)
+	return promptsGetResult{Messages: wire, ResultType: rt, Meta: meta}, nil
 }
 
 func (s *Server) invokePrompt(ctx context.Context, prompt Prompt, args map[string]any) (messages []PromptMessage, err error) {

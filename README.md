@@ -248,7 +248,7 @@ type Tool struct {
 	Name         string           `json:"name"`
 	Title        string           `json:"title,omitempty"`
 	Description  string           `json:"description,omitempty"`
-	InputSchema  InputSchema      `json:"inputSchema"`
+	InputSchema  any              `json:"inputSchema"` // InputSchema, or any JSON Schema value
 	OutputSchema any              `json:"outputSchema,omitempty"`
 	Annotations  *ToolAnnotations `json:"annotations,omitempty"`
 	Handler      ToolHandler      `json:"-"`
@@ -256,6 +256,10 @@ type Tool struct {
 
 type ToolHandler func(ctx context.Context, args map[string]any) (string, error)
 ```
+
+- **Arguments are checked first.** With a `gomcp.InputSchema`, missing `Required` arguments and values of the wrong primitive type are answered as a tool error (`isError: true`) without running the handler. Only `Required` and top-level types are checked: not nested objects. Any other schema value is advertised as is and left to your handler to enforce.
+- **Structured output.** With an `OutputSchema` set, a handler that returns JSON also gets it emitted as `structuredContent`.
+- **Header mirroring.** `Property{Type: "string", Header: "Region"}` (`x-mcp-header`) makes 2026-07-28 HTTP clients repeat that argument as `Mcp-Param-Region`, so a gateway can route on it. The server rejects requests where the two disagree.
 
 ### `srv.AddResource(res Resource)`
 
@@ -295,12 +299,14 @@ type PromptHandler func(ctx context.Context, args map[string]any) ([]PromptMessa
 
 type PromptMessage struct {
 	Role    string `json:"role"`    // "user" or "assistant"
-	Content any    `json:"content"` // string or content block
+	Content any    `json:"content"` // string (sent as a text block) or content block
 }
 
 // Helper:
 func NewTextContent(text string) map[string]any
 ```
+
+A `prompts/get` that omits a `Required` argument gets `-32602`; the handler does not run.
 
 ### `srv.Run() error`
 
@@ -309,6 +315,8 @@ Starts the server loop. Reads JSON-RPC 2.0 from `os.Stdin`, writes responses to 
 ### `srv.Handler() http.Handler` / `srv.ListenAndServe(addr) error` / `srv.Serve(l net.Listener) error`
 
 Serves the same JSON-RPC dispatch over the MCP **Streamable HTTP** transport. Each `POST` carries one JSON-RPC message; responses are `application/json` or SSE (when the client's `Accept` prefers it), notifications get `202`, and anything but `POST` (with a JSON body) is `405`/`415`. Reuses `MaxRequestBytes` and `HandlerTimeout`. Stateless — no session management, no server-initiated streams.
+
+A `2026-07-28` request must carry `MCP-Protocol-Version`, `Mcp-Method`, and (for calls and reads) `Mcp-Name` headers that match its body; a mismatch is `400` with JSON-RPC error `-32020`. Its malformed requests get `400` and unknown methods `404`. For older clients, protocol errors stay `200` with a JSON-RPC error body.
 
 ```go
 srv := gomcp.NewServer("my-server", "1.0.0")
@@ -331,6 +339,12 @@ out, _ := c.CallTool(ctx, "echo", map[string]any{"message": "hi"})
 
 Methods: `Initialize`, `NotifyInitialized`, `ListTools`, `CallTool`, `ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt`, `Close`.
 
+- `Initialize` probes `server/discover` first and falls back to the legacy handshake, so one client speaks to both generations of server. `NotifyInitialized` is a no-op when the modern protocol was negotiated.
+- List methods follow `nextCursor` and return every page.
+- A server error is a `*gomcp.RPCError` (`Code`, `Message`, `Data`); use `errors.As`.
+- The HTTP client refuses redirects to another origin: tool arguments and credentials go only to the server you named.
+- `Close` on a stdio client gives the server two seconds to exit after stdin closes, then kills it.
+
 ### `srv.SetAuthToken(token string)` / `srv.SetAllowedOrigins(origins []string)`
 
 Optional HTTP-transport hardening:
@@ -340,8 +354,14 @@ Optional HTTP-transport hardening:
 
 Both default to off; stdio is never affected — its trust model is the user launching the process.
 
+An empty token means *no authentication*, so check that the variable is actually set:
+
 ```go
-srv.SetAuthToken(os.Getenv("MCP_TOKEN"))
+token := os.Getenv("MCP_TOKEN")
+if token == "" {
+    log.Fatal("MCP_TOKEN is not set")
+}
+srv.SetAuthToken(token)
 srv.SetAllowedOrigins([]string{"https://claude.ai"})
 ```
 
@@ -394,7 +414,9 @@ Optional natural-language guidance returned by `initialize` and `server/discover
 
 ### `gomcp.SafeJoin(root, userPath string) (string, error)`
 
-Resolves a model-supplied path against a root directory and rejects traversal, absolute escapes, and symlink escapes.
+Resolves a model-supplied path against a root directory and rejects traversal, absolute escapes, and symlink escapes, including symlinked parents of files that do not exist yet and dangling links. Returns the path with symlinks resolved, so do not compare it textually with an unresolved `root`.
+
+The check happens before you open the file. If someone hostile can create symlinks inside `root` while you run, use [`os.OpenRoot`](https://pkg.go.dev/os#OpenRoot) instead.
 
 ### `srv.RunContext(ctx) error` / `srv.RunWithIOContext(ctx, r, w) error`
 
@@ -404,14 +426,16 @@ Same as `Run` / `RunWithIO`, but handler invocations inherit `ctx`. Set `Server.
 
 ## Protocol Support
 
-Default protocol version: **2026-07-28**. Legacy clients that still send `initialize` keep working — the server echoes `2024-11-05`, `2025-03-26`, or `2025-11-25` when asked.
+Default protocol version: **2026-07-28**. Legacy clients that still send `initialize` keep working — the server echoes `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25` when asked, and offers `2025-11-25` otherwise. `initialize` never negotiates `2026-07-28`, which has no handshake.
+
+A `2026-07-28` request declares itself in `params._meta` with `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`; both are required.
 
 | Method | Description |
 |--------|-------------|
 | `server/discover` | 2026-07-28 capability probe — versions, identity, cache hints |
 | `initialize` | Legacy handshake — reports server name, version, capabilities |
 | `notifications/initialized` | Consumed silently |
-| `ping` | Liveness check (kept for older clients) |
+| `ping` | Liveness check (older clients only; like `initialize`, it is `-32601` for `2026-07-28`) |
 | `tools/list` | Returns metadata for all registered tools (deterministic order, optional cursor) |
 | `tools/call` | Dispatches a call to the matching tool handler |
 | `resources/list` | Returns metadata for all registered resources |
@@ -420,7 +444,9 @@ Default protocol version: **2026-07-28**. Legacy clients that still send `initia
 | `prompts/list` | Returns metadata for all registered prompts |
 | `prompts/get` | Builds a prompt from arguments |
 
-2026-only result fields (`resultType`, `ttlMs`, `cacheScope`, `_meta`) are emitted only when the client declares protocol version `2026-07-28`. Older clients keep seeing the pre-2026 JSON shape.
+2026-only result fields (`resultType`, `ttlMs`, `cacheScope`, `_meta`) are emitted only when the client declares protocol version `2026-07-28`. Older clients keep seeing the pre-2026 JSON shape. `cacheScope` defaults to `private` when HTTP auth is configured and `public` otherwise.
+
+Not implemented: `subscriptions/listen`, resource templates, and cancelling a running handler over stdio (messages are handled one at a time; bound handlers with `HandlerTimeout`).
 
 ---
 

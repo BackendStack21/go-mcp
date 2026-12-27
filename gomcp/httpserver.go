@@ -1,9 +1,9 @@
 package gomcp
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -26,9 +26,15 @@ import (
 // GET stream, and DELETE is not supported. GET, DELETE, and PUT return 405.
 // Content-Type must be application/json; anything else is a 415.
 //
+// A 2026-07-28 request must carry MCP-Protocol-Version, Mcp-Method, and
+// Mcp-Name headers (plus Mcp-Param-* for annotated arguments) that agree with
+// its body; otherwise it gets 400 with a -32020 error. Its protocol errors
+// also carry an HTTP status: 400, or 404 for an unknown method. For older
+// clients those stay 200 with a JSON-RPC error, except that an unsupported
+// MCP-Protocol-Version header is a 400.
+//
 // Message size and handler behavior follow the Server's existing settings
-// (MaxRequestBytes, HandlerTimeout). Bad input is answered in-band with a
-// JSON-RPC error and never fails the HTTP layer.
+// (MaxRequestBytes, HandlerTimeout).
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
@@ -40,6 +46,7 @@ const (
 	defaultReadHeaderTimeout = 10 * time.Second
 	defaultReadTimeout       = 30 * time.Second
 	defaultIdleTimeout       = 120 * time.Second
+	defaultWriteTimeout      = 60 * time.Second // per response, after the handler returns
 )
 
 // newHTTPServer builds the http.Server used by ListenAndServe and Serve.
@@ -92,9 +99,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if authFunc != nil {
 		authorized = authFunc(r)
 	} else if authToken != "" {
-		const prefix = "Bearer "
-		authz := r.Header.Get("Authorization")
-		authorized = strings.HasPrefix(authz, prefix) && constantTimeEqual(strings.TrimPrefix(authz, prefix), authToken)
+		// The auth scheme is case-insensitive (RFC 9110); the token is not.
+		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+		authorized = ok && strings.EqualFold(scheme, "Bearer") && constantTimeEqual(token, authToken)
 	}
 	if !authorized {
 		challenge := `Bearer realm="mcp"`
@@ -120,51 +127,85 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Cap the body at maxReq+1 bytes so an oversized request is detected
-	// without ever buffering it fully (constant memory, like readMessage).
 	// A negative MaxRequestBytes disables the cap for stdio, but the HTTP
-	// transport always enforces a floor so a remote peer can never OOM
-	// the process.
+	// transport always enforces one so a remote peer can never OOM the
+	// process.
 	s.mu.RLock()
 	maxReq := s.MaxRequestBytes
 	s.mu.RUnlock()
-	if maxReq == 0 {
-		maxReq = DefaultMaxRequestBytes
-	}
 	if maxReq <= 0 || maxReq > DefaultMaxRequestBytes {
 		maxReq = DefaultMaxRequestBytes
 	}
-	if maxReq > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, maxReq+1)
+	// Until 2026-07-28, protocol errors are HTTP 200 with a JSON-RPC error.
+	strict := r.Header.Get(headerProtocolVersion) == ProtocolVersion20260728
+	status := func(code int) int {
+		if strict {
+			return code
+		}
+		return http.StatusOK
 	}
-	body, err := io.ReadAll(r.Body)
-	if err != nil || (maxReq > 0 && int64(len(body)) > maxReq) {
-		writeRawJSONHTTP(w, marshalHTTP(NewJSONRPCError(nil, ErrCodeInvalidRequest,
-			fmt.Sprintf("Invalid Request: message exceeds maximum size of %d bytes", maxReq))))
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxReq))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeRPC(w, r, status(http.StatusRequestEntityTooLarge), tooLargeError(maxReq))
+			return
+		}
+		http.Error(w, "cannot read request body", http.StatusBadRequest)
 		return
 	}
 
-	// Reuse the stdio dispatch loop: feed it one newline-terminated
-	// message and capture the response it writes.
-	var out bytes.Buffer
-	in := bytes.NewReader(append(body, '\n'))
-	_ = s.RunWithIOContext(r.Context(), in, &out)
-
-	resp := out.Bytes()
-	if len(bytes.TrimSpace(resp)) == 0 {
-		// The loop only writes nothing for a notification (no id).
+	// The body is one message, not a stream: unlike a stdio line it may
+	// contain newlines, and anything after the first value is an error.
+	req, perr := parseMessage(body)
+	if perr != nil {
+		writeRPC(w, r, status(http.StatusBadRequest), perr)
+		return
+	}
+	if req == nil { // a JSON-RPC response; accepted and ignored
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if e := req.checkEnvelope(); e != nil {
+		writeRPC(w, r, http.StatusBadRequest, e)
+		return
+	}
+	if e := s.checkHTTPHeaders(r.Header, req); e != nil {
+		writeRPC(w, r, http.StatusBadRequest, e)
+		return
+	}
+	if req.isNotification() {
+		s.handleNotification(req.method)
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
-	if wantsSSE(r.Header.Get("Accept")) {
+	resp := s.dispatch(r.Context(), req)
+	code := http.StatusOK
+	if e, ok := resp.(*JSONRPCError); ok && req.modern && e.Error.Code == ErrCodeMethodNotFound {
+		code = http.StatusNotFound
+	}
+	writeRPC(w, r, code, resp)
+}
+
+// writeRPC sends one JSON-RPC response as JSON, or as a single SSE event if
+// the client prefers that.
+func writeRPC(w http.ResponseWriter, r *http.Request, code int, resp any) {
+	body := encodeResponse(resp)
+	// Bound the write, not the handler, so a client that stops reading
+	// cannot pin the connection. net/http clears it after the request.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+	if code == http.StatusOK && wantsSSE(r.Header.Get("Accept")) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, "event: message\ndata: %s\n\n", bytes.TrimSuffix(resp, []byte("\n")))
+		w.WriteHeader(code)
+		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", body)
 		return
 	}
-	writeRawJSONHTTP(w, resp)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(append(body, '\n'))
 }
 
 // wantsSSE reports whether the client's Accept header asks for SSE in
@@ -182,20 +223,6 @@ func wantsSSE(accept string) bool {
 	return false
 }
 
-func marshalHTTP(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal marshal error"}}`)
-	}
-	return b
-}
-
-func writeRawJSONHTTP(w http.ResponseWriter, body []byte) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
-}
-
 func containsString(list []string, s string) bool {
 	for _, v := range list {
 		if v == s {
@@ -205,8 +232,9 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
-// constantTimeEqual compares tokens without leaking value information
-// through timing (crypto/subtle).
+// constantTimeEqual compares tokens without leaking their contents or length
+// through timing. Hashing first gives ConstantTimeCompare equal-length inputs.
 func constantTimeEqual(a, b string) bool {
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ha, hb := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }

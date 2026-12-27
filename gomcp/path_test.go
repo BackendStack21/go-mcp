@@ -133,3 +133,67 @@ func TestSafeJoinRejectsNUL(t *testing.T) {
 		t.Fatal("expected error for NUL in path")
 	}
 }
+
+// A path whose last component does not exist yet used to skip the symlink
+// check, so a write through a linked directory landed outside root.
+func TestSafeJoinRejectsNewFileThroughSymlink(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	links := map[string]string{
+		"dir":      outside,
+		"dangling": filepath.Join(outside, "created"),
+		"loop":     filepath.Join(root, "loop"),
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{"dir/new", "dir/a/b/new", "dangling", "dangling/new", "loop", "loop/new"} {
+		if got, err := SafeJoin(root, p); err == nil {
+			t.Errorf("SafeJoin(%q) = %q, want error", p, got)
+		}
+	}
+}
+
+func TestSafeJoinAllowsNewFileInsideRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for in, want := range map[string]string{
+		"new":        "new",
+		"a/b/new":    "a/b/new",
+		"link/new":   "real/new",
+		"link/x/new": "real/x/new",
+	} {
+		got, err := SafeJoin(root, in)
+		if err != nil || got != filepath.Join(root, filepath.FromSlash(want)) {
+			t.Errorf("SafeJoin(%q) = %q, %v", in, got, err)
+		}
+	}
+}
+
+// A root reached through a symlink used to reject every existing file.
+func TestSafeJoinSymlinkedRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "real")
+	link := filepath.Join(base, "link")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "f"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"f", "new", filepath.Join(link, "f")} {
+		got, err := SafeJoin(link, p)
+		if err != nil || got != filepath.Join(root, filepath.Base(p)) {
+			t.Errorf("SafeJoin(link, %q) = %q, %v", p, got, err)
+		}
+	}
+}

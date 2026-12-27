@@ -119,7 +119,7 @@ func TestStdioClientFullSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 || msgs[0].Content != "prompt-body" {
+	if len(msgs) != 1 || contentText(msgs[0]) != "prompt-body" {
 		t.Fatalf("messages = %+v", msgs)
 	}
 }

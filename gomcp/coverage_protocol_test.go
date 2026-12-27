@@ -1,32 +1,42 @@
 package gomcp
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 )
 
-// protocolVersionFromParams: _meta wins, then top-level, then none.
-func TestProtocolVersionFromParams(t *testing.T) {
+// checkEnvelope reads the version from _meta only, and validates what a
+// 2026-07-28 request must carry there.
+func TestCheckEnvelope(t *testing.T) {
+	const v, caps = `"io.modelcontextprotocol/protocolVersion":`, `"io.modelcontextprotocol/clientCapabilities":`
 	cases := []struct {
-		params string
-		want   string
+		name, params, version string
+		modern                bool
+		code                  int
 	}{
-		{`{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"protocolVersion":"2024-11-05"}`, "2026-07-28"},
-		{`{"protocolVersion":"2025-03-26"}`, "2025-03-26"},
-		{`{}`, ""},
-		{``, ""},
-		{`null`, ""},
+		{"modern", `{"_meta":{` + v + `"2026-07-28",` + caps + `{}},"protocolVersion":"2024-11-05"}`, "2026-07-28", true, 0},
+		{"top level is not the envelope", `{"protocolVersion":"2025-03-26"}`, "", false, 0},
+		{"empty", `{}`, "", false, 0},
+		{"null", `null`, "", false, 0},
+		{"unrelated meta", `{"_meta":{"progressToken":1}}`, "", false, 0},
+		{"legacy version in meta", `{"_meta":{` + v + `"2025-11-25"}}`, "2025-11-25", false, 0},
+		{"meta not an object", `{"_meta":[]}`, "", false, ErrCodeInvalidParams},
+		{"version not a string", `{"_meta":{` + v + `5}}`, "", false, ErrCodeInvalidParams},
+		{"missing capabilities", `{"_meta":{` + v + `"2026-07-28"}}`, "2026-07-28", false, ErrCodeInvalidParams},
+		{"null capabilities", `{"_meta":{` + v + `"2026-07-28",` + caps + `null}}`, "2026-07-28", false, ErrCodeInvalidParams},
+		{"unknown version", `{"_meta":{` + v + `"2099-01-01"}}`, "2099-01-01", false, ErrCodeUnsupportedProtocolVersion},
 	}
 	for _, tc := range cases {
-		var raw json.RawMessage
-		if tc.params != "" && tc.params != "null" {
-			raw = json.RawMessage(tc.params)
-		} else if tc.params == "null" {
-			raw = json.RawMessage("null")
+		req, perr := parseMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":` + tc.params + `}`))
+		if perr != nil {
+			t.Fatalf("%s: %+v", tc.name, perr)
 		}
-		if got := protocolVersionFromParams(raw); got != tc.want {
-			t.Errorf("params %s: got %q, want %q", tc.params, got, tc.want)
+		code := 0
+		if e := req.checkEnvelope(); e != nil {
+			code = e.Error.Code
+		}
+		if code != tc.code || req.version != tc.version || req.modern != tc.modern {
+			t.Errorf("%s: code=%d version=%q modern=%v", tc.name, code, req.version, req.modern)
 		}
 	}
 }
@@ -39,8 +49,11 @@ func TestNegotiateProtocolVersionFallback(t *testing.T) {
 	if got := negotiateProtocolVersion("1999-01-01", "fallback-ver"); got != "fallback-ver" {
 		t.Errorf("fallback = %q", got)
 	}
-	if got := negotiateProtocolVersion("", ""); got != DefaultProtocolVersion {
-		t.Errorf("default = %q", got)
+	// initialize must never negotiate 2026-07-28, which removed it.
+	for _, tc := range [][2]string{{"", ""}, {"", DefaultProtocolVersion}, {ProtocolVersion20260728, DefaultProtocolVersion}} {
+		if got := negotiateProtocolVersion(tc[0], tc[1]); got != LatestLegacyProtocolVersion {
+			t.Errorf("negotiate(%q, %q) = %q", tc[0], tc[1], got)
+		}
 	}
 }
 
