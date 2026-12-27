@@ -18,7 +18,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/BackendStack21/go-mcp/gomcp"
+	"github.com/BackendStack21/go-mcp/v2/gomcp"
 )
 
 func main() {

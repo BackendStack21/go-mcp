@@ -23,7 +23,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/BackendStack21/go-mcp/gomcp"
+	"github.com/BackendStack21/go-mcp/v2/gomcp"
 	_ "github.com/lib/pq"
 )
 
