@@ -475,15 +475,25 @@ func TestParamHeadersFromSchema(t *testing.T) {
 	}
 }
 
-// One bad annotation must not switch off the tool's valid ones.
+// One bad annotation must not switch off the tool's valid ones, and its own
+// header, which cannot be checked, must not be sent.
 func TestInvalidAnnotationKeepsOthersEnforced(t *testing.T) {
 	srv := NewServer("a", "1")
 	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{
 		"region": {Type: "string", Header: "Region"}, "amount": {Type: "number", Header: "Amount"}}}))
-	w := post(t, srv.Handler(), modernReq("tools/call", `"name":"t","arguments":{"region":"us"}`),
-		"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t", "Mcp-Param-Region", "eu")
-	if w.Code != 400 || !strings.Contains(w.Body.String(), "-32020") {
-		t.Errorf("%d %s", w.Code, w.Body)
+	for _, tc := range []struct {
+		status int
+		params []string
+	}{
+		{200, []string{"Mcp-Param-Region", "us"}},
+		{400, []string{"Mcp-Param-Region", "eu"}},
+		{400, []string{"Mcp-Param-Region", "us", "Mcp-Param-Amount", "1"}},
+	} {
+		w := post(t, srv.Handler(), modernReq("tools/call", `"name":"t","arguments":{"region":"us","amount":1000000}`),
+			append([]string{"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t"}, tc.params...)...)
+		if w.Code != tc.status {
+			t.Errorf("%v: %d %s", tc.params, w.Code, w.Body)
+		}
 	}
 }
 
@@ -723,10 +733,10 @@ func TestListAllLimits(t *testing.T) {
 		return listAll[Tool](t.Context(), &clientCore{c: f}, "tools/list", "tools")
 	}
 	page := 0
-	padding := strings.Repeat(" ", int(MaxResponseBytes/2))
-	if _, err := list(func(outbound) string {
+	padding := strings.Repeat("x", int(MaxResponseBytes/2))
+	if _, err := list(func(outbound) string { // counted wherever it is
 		page++
-		return fmt.Sprintf(`{"tools":[%s],"nextCursor":"%d"}`, padding, page)
+		return fmt.Sprintf(`{"tools":[],"junk":"%s","nextCursor":"%d"}`, padding, page)
 	}); err == nil || page > 3 {
 		t.Errorf("total size: err = %v after %d pages", err, page)
 	}
@@ -773,6 +783,7 @@ func TestJSONValueLimit(t *testing.T) {
 	for name, body := range map[string]string{
 		"items":  `{"prompts":[` + many + `]}`,
 		"nested": `{"prompts":[{"name":"p","arguments":[` + many + `]}]}`,
+		"junk":   `{"prompts":[],"x":[` + many + `]}`,
 	} {
 		cc := &clientCore{c: rpcFunc(func(outbound) string { return body })}
 		if _, err := cc.ListPrompts(t.Context()); err == nil {
@@ -780,8 +791,14 @@ func TestJSONValueLimit(t *testing.T) {
 		}
 	}
 	cc := &clientCore{c: rpcFunc(func(outbound) string {
-		return `{"messages":[{"role":"user","content":[` + many + `]}]}`
+		return `{"content":[` + many + `],"contents":[` + many + `],"messages":[{"role":"user","content":[` + many + `]}]}`
 	})}
+	if _, err := cc.CallTool(t.Context(), "t", nil); err == nil {
+		t.Error("CallTool: accepted")
+	}
+	if _, err := cc.ReadResource(t.Context(), "u"); err == nil {
+		t.Error("ReadResource: accepted")
+	}
 	if _, err := cc.GetPrompt(t.Context(), "p", nil); err == nil {
 		t.Error("GetPrompt: accepted")
 	}
@@ -881,7 +898,7 @@ func TestWriteDeadlineOnlyOnOwnServer(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"big"}}`)).WithContext(tc.ctx)
 		r.Header.Set("Content-Type", "application/json")
 		own.Handler.ServeHTTP(w, r)
-		// 1 MiB earns 32 seconds on top of the base.
+		// 1 MiB earns 128 seconds on top of the base.
 		if left := time.Until(w.deadline); tc.want != (left > defaultWriteTimeout+20*time.Second) || !tc.want && !w.deadline.IsZero() {
 			t.Errorf("%s: deadline in %v", name, left)
 		}

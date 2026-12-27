@@ -154,7 +154,7 @@ const (
 	maxListPages = 1000
 	// maxCursorBytes keeps cursors, which are remembered, from adding up.
 	maxCursorBytes = 64 << 10
-	// maxJSONValues bounds what one list or prompt decodes into.
+	// maxJSONValues bounds what one result, or one whole list, decodes into.
 	maxJSONValues = 1_000_000
 )
 
@@ -308,17 +308,22 @@ func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]
 		if cursor != nil {
 			params["cursor"] = cursor
 		}
-		var res map[string]json.RawMessage
-		if err := cc.request(ctx, method, params, nil, &res); err != nil {
+		var raw json.RawMessage
+		if err := cc.request(ctx, method, params, nil, &raw); err != nil {
 			return nil, err
 		}
-		raw := res[key]
 		if total += int64(len(raw)); total > MaxResponseBytes {
 			return nil, fmt.Errorf("%s: pages exceed %d bytes in total", method, MaxResponseBytes)
 		}
-		var items []T
-		if err := decodeBounded(raw, &budget, &items); err != nil {
+		var res map[string]json.RawMessage
+		if err := decodeBounded(raw, &budget, &res); err != nil {
 			return nil, fmt.Errorf("decode result: %w", err)
+		}
+		var items []T
+		if len(res[key]) > 0 {
+			if err := json.Unmarshal(res[key], &items); err != nil {
+				return nil, fmt.Errorf("decode result: %w", err)
+			}
 		}
 		all = append(all, items...)
 
@@ -397,10 +402,8 @@ func (cc *clientCore) toolBindings(name string) []paramHeader {
 
 func (cc *clientCore) CallTool(ctx context.Context, name string, args map[string]any) (string, error) {
 	var res struct {
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
+		Content json.RawMessage `json:"content"`
+		IsError bool            `json:"isError"`
 	}
 	params := map[string]any{"name": name}
 	if len(args) > 0 {
@@ -421,8 +424,15 @@ func (cc *clientCore) CallTool(ctx context.Context, name string, args map[string
 	if err != nil {
 		return "", err
 	}
+	var blocks []struct {
+		Text string `json:"text"`
+	}
+	budget := maxJSONValues
+	if err := decodeBounded(res.Content, &budget, &blocks); err != nil {
+		return "", fmt.Errorf("decode result: %w", err)
+	}
 	var sb strings.Builder
-	for _, c := range res.Content {
+	for _, c := range blocks {
 		sb.WriteString(c.Text)
 	}
 	if res.IsError {
@@ -437,17 +447,22 @@ func (cc *clientCore) ListResources(ctx context.Context) ([]Resource, error) {
 
 func (cc *clientCore) ReadResource(ctx context.Context, uri string) (string, error) {
 	var res struct {
-		Contents []struct {
-			Text string `json:"text"`
-		} `json:"contents"`
+		Contents json.RawMessage `json:"contents"`
 	}
 	if err := cc.request(ctx, "resources/read", map[string]any{"uri": uri}, nil, &res); err != nil {
 		return "", err
 	}
-	if len(res.Contents) == 0 {
+	var contents []struct {
+		Text string `json:"text"`
+	}
+	budget := maxJSONValues
+	if err := decodeBounded(res.Contents, &budget, &contents); err != nil {
+		return "", fmt.Errorf("decode result: %w", err)
+	}
+	if len(contents) == 0 {
 		return "", fmt.Errorf("resource %q returned no contents", uri)
 	}
-	return res.Contents[0].Text, nil
+	return contents[0].Text, nil
 }
 
 func (cc *clientCore) ListPrompts(ctx context.Context) ([]Prompt, error) {
@@ -952,9 +967,7 @@ func (c *StdioClient) readLoop(r io.Reader) {
 		var env struct {
 			ID     json.RawMessage `json:"id"`
 			Method *string         `json:"method"`
-			Error  *struct {
-				Code int `json:"code"`
-			} `json:"error"`
+			Error  json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal(line, &env) != nil || env.Method != nil {
 			continue
@@ -962,9 +975,8 @@ func (c *StdioClient) readLoop(r io.Reader) {
 		var ch chan stdioReply
 		if id, ok := parseResponseID(env.ID); ok {
 			ch = c.takePending(id)
-		} else if env.Error != nil && (len(env.ID) == 0 || string(env.ID) == "null") &&
-			(env.Error.Code == ErrCodeInvalidRequest || env.Error.Code == ErrCodeParse) {
-			ch = c.takeUnreadable()
+		} else if len(env.Error) > 0 && (len(env.ID) == 0 || string(env.ID) == "null") {
+			ch = c.takeNullID(env.Error)
 		}
 		if ch != nil {
 			ch <- stdioReply{body: line} // buffered cap 1; never blocks
@@ -989,20 +1001,39 @@ func (c *StdioClient) abandon(id int64) {
 	defer c.pendingMu.Unlock()
 	if call, waiting := c.pending[id]; waiting {
 		delete(c.pending, id)
-		if len(c.abandoned) < maxAbandoned {
-			c.abandoned[id] = call.size
+		c.abandoned[id] = call.size
+		if len(c.abandoned) > maxAbandoned { // the smallest matters least
+			smallest := id
+			for old, size := range c.abandoned {
+				if size < c.abandoned[smallest] {
+					smallest = old
+				}
+			}
+			delete(c.abandoned, smallest)
 		}
 	}
 }
 
-// takeUnreadable returns the channel of the call that a null-id error is
-// about, or nil if that is an abandoned one. We only send valid JSON, so what
-// a server cannot read must be too large for it. That makes it the largest
-// request outstanding: if the error was for a smaller one, the largest has
-// been, or will be, refused as well.
-func (c *StdioClient) takeUnreadable() chan stdioReply {
+// takeNullID returns the channel of the call that an error without an id is
+// about, or nil if that is unknown or an abandoned one.
+//
+// With one request outstanding it is that one. Otherwise only a complaint
+// that a line was unreadable can be placed. We send valid JSON, so the line
+// must have been too large, which makes it the largest one outstanding: if
+// the error was for a smaller one, the largest has been, or will be, refused
+// as well.
+func (c *StdioClient) takeNullID(errObj json.RawMessage) chan stdioReply {
+	var e struct {
+		Code float64 `json:"code"`
+	}
+	_ = json.Unmarshal(errObj, &e) // a malformed error has no usable code
+	unreadable := e.Code == ErrCodeInvalidRequest || e.Code == ErrCodeParse
+
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
+	if !unreadable && len(c.pending)+len(c.abandoned) != 1 {
+		return nil
+	}
 	var largest int64
 	size := -1
 	for id, call := range c.pending {

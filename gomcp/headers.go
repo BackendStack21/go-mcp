@@ -84,9 +84,10 @@ type paramHeader struct {
 	path    []string // property names from the arguments root
 	name    string
 	integer bool
-	// ambiguous marks a header that several arguments claim. It cannot be
-	// checked, so a request must not carry it.
-	ambiguous bool
+	// uncheckable marks a header whose annotation is invalid, or which several
+	// arguments claim. A request must not carry it, since a gateway might
+	// trust what this server cannot verify.
+	uncheckable bool
 }
 
 // errUnsendable reports an argument with no header form.
@@ -94,7 +95,7 @@ var errUnsendable = errors.New("must be a string, a boolean, or an integer withi
 
 // paramHeadersFromSchema collects the x-mcp-header annotations of an input
 // schema. An invalid annotation is an error: the spec has clients refuse such
-// a tool, since the header could not be relied on. The valid bindings are
+// a tool, since the header could not be relied on. The bindings are
 // returned regardless, so one typo does not disarm a server's other checks.
 func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 	b, err := json.Marshal(schema)
@@ -118,7 +119,7 @@ func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 	}
 	for i, h := range out {
 		if count[strings.ToLower(h.name)] > 1 {
-			out[i].ambiguous = true
+			out[i].uncheckable = true
 			errs = append(errs, fmt.Errorf("duplicate %s %q", schemaHeaderKey, h.name))
 		}
 	}
@@ -144,6 +145,7 @@ func walkSchema(node any, path []string, reachable bool, out *[]paramHeader, err
 	if raw, ok := schema[schemaHeaderKey]; ok {
 		name, _ := raw.(string)
 		typ, _ := schema["type"].(string)
+		problems := len(*errs)
 		switch {
 		case len(*out) >= maxParamHeaders:
 			*errs = append(*errs, fmt.Errorf("more than %d %s annotations", maxParamHeaders, schemaHeaderKey))
@@ -153,8 +155,9 @@ func walkSchema(node any, path []string, reachable bool, out *[]paramHeader, err
 			*errs = append(*errs, fmt.Errorf("property %q: invalid %s name %q", strings.Join(path, "."), schemaHeaderKey, name))
 		case typ != "string" && typ != "integer" && typ != "boolean":
 			*errs = append(*errs, fmt.Errorf("property %q: %s requires type string, integer, or boolean", strings.Join(path, "."), schemaHeaderKey))
-		default:
-			*out = append(*out, paramHeader{path: path, name: name, integer: typ == "integer"})
+		}
+		if len(*out) < maxParamHeaders && isHeaderToken(name) {
+			*out = append(*out, paramHeader{path: path, name: name, integer: typ == "integer", uncheckable: len(*errs) > problems})
 		}
 	}
 	for key, v := range schema {
@@ -324,10 +327,10 @@ func (s *Server) checkParamHeaders(h http.Header, tool string, req *request, req
 	}
 	for _, b := range bindings {
 		arg := b.lookup(args)
-		if arg == nil || b.ambiguous {
+		if arg == nil || b.uncheckable {
 			if len(h.Values(headerParamPrefix+b.name)) > 0 {
-				if b.ambiguous {
-					return fmt.Errorf("%s is claimed by several arguments", headerParamPrefix+b.name)
+				if b.uncheckable {
+					return fmt.Errorf("%s has an invalid annotation and cannot be checked", headerParamPrefix+b.name)
 				}
 				return fmt.Errorf("unexpected %s for an absent argument", headerParamPrefix+b.name)
 			}

@@ -326,7 +326,7 @@ srv := gomcp.NewServer("my-server", "1.0.0")
 srv.ListenAndServe("localhost:8080") // blocks
 ```
 
-`ListenAndServe` and `Serve` time out slow clients. If you mount `srv.Handler()` on your own `http.Server`, set its `ReadTimeout` and `WriteTimeout`.
+`ListenAndServe` and `Serve` time out slow clients: a response must be read within 60 seconds plus one second per 8 KiB. If you mount `srv.Handler()` on your own `http.Server`, set its `ReadTimeout` and `WriteTimeout`.
 
 ### Client — `gomcp.NewHTTPClient(url)` / `gomcp.NewStdioClient(path, args...)`
 

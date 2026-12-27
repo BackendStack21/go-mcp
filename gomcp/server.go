@@ -198,8 +198,9 @@ func (s *Server) SetAllowedOrigins(origins []string) {
 // with request handling.
 //
 // A nil InputSchema is advertised as "an object with no declared properties".
-// Invalid x-mcp-header annotations are reported on stderr and not enforced;
-// conforming HTTP clients will refuse to use such a tool.
+// Invalid x-mcp-header annotations are reported on stderr. Conforming HTTP
+// clients will refuse such a tool, and requests that do carry the header in
+// question are rejected.
 func (s *Server) AddTool(tool Tool) {
 	if tool.InputSchema == nil {
 		tool.InputSchema = InputSchema{}

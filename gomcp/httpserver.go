@@ -53,7 +53,7 @@ const (
 	defaultIdleTimeout       = 120 * time.Second
 	defaultWriteTimeout      = 60 * time.Second // plus one second per minWriteRate bytes
 
-	minWriteRate = 32 << 10 // bytes per second
+	minWriteRate = 8 << 10 // bytes per second
 )
 
 // newHTTPServer builds the http.Server used by ListenAndServe and Serve.

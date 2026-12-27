@@ -226,3 +226,33 @@ echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"what is cance
 		t.Errorf("big after small: %v", err)
 	}
 }
+
+// However odd the error, a call whose answer it is does not hang.
+func TestStdioOddErrorsReachCaller(t *testing.T) {
+	t.Parallel()
+	for _, reply := range []string{
+		`{"id":1,"error":"boom"}`,
+		`{"id":1,"error":{"code":"E"}}`,
+		`{"id":1,"error":{"code":-32000.0,"message":"m"}}`,
+		`{"id":null,"error":{"code":-32000,"message":"too big"}}`,
+		`{"id":null,"error":"boom"}`,
+	} {
+		c := shellServer(t, `read a; echo '`+reply+`'; read b`)
+		if _, err := c.CallTool(shortCtx(t), "t", nil); err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: err = %v", reply, err)
+		}
+	}
+}
+
+func TestStdioAbandonedRecordKeepsLargest(t *testing.T) {
+	c := &StdioClient{pending: map[int64]stdioCall{}, abandoned: map[int64]int{}}
+	for id := int64(1); id <= maxAbandoned+10; id++ {
+		c.pending[id] = stdioCall{size: 10}
+		c.abandon(id)
+	}
+	c.pending[5000] = stdioCall{size: 99}
+	c.abandon(5000)
+	if len(c.abandoned) != maxAbandoned || c.abandoned[5000] != 99 {
+		t.Errorf("%d recorded, largest = %d", len(c.abandoned), c.abandoned[5000])
+	}
+}
