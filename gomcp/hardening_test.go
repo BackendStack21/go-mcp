@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -74,6 +75,27 @@ func TestMessageClassification(t *testing.T) {
 		got := strings.Join(serve(t, srv, in), "\n")
 		if want == "" && got != "" || !strings.Contains(got, want) {
 			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSchemaEncoding(t *testing.T) {
+	type extended struct {
+		InputSchema
+		AdditionalProperties bool `json:"additionalProperties"`
+	}
+	const empty = `{"type":"object","properties":{}}`
+	for want, schema := range map[string]any{
+		empty: nil,
+		`{"type":"object","properties":{},"required":["a"]}`:             &InputSchema{Required: []string{"a"}},
+		`{"type":"object","properties":{},"additionalProperties":false}`: extended{InputSchema: InputSchema{Type: "object", Properties: map[string]Property{}}},
+		`{"$ref":"#/x"}`: map[string]any{"$ref": "#/x"},
+	} {
+		srv := NewServer("s", "1")
+		srv.AddTool(Tool{Name: "t", InputSchema: schema, OutputSchema: InputSchema{}})
+		got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)[0]
+		if !strings.Contains(got, `"inputSchema":`+want) || !strings.Contains(got, `"outputSchema":`+empty) {
+			t.Errorf("%T: %s", schema, got)
 		}
 	}
 }
@@ -338,6 +360,8 @@ func TestHTTPModernHeaders(t *testing.T) {
 		{"param mismatch", region, []string{ver, v26, m, "tools/call", n, "t", "Mcp-Param-Region", "us", "Mcp-Param-N", "42"}, 400, "-32020"},
 		{"param without argument", call, []string{ver, v26, m, "tools/call", n, "t", "Mcp-Param-Region", "eu"}, 400, "-32020"},
 
+		{"bad params found while handling", modernReq("tools/list", `"cursor":7`), []string{ver, v26, m, "tools/list"}, 200, "-32602"},
+		{"errors are never SSE", modernReq("nope", ""), []string{ver, v26, m, "nope", "Accept", "text/event-stream"}, 404, `{"jsonrpc"`},
 		{"unknown method", modernReq("nope", ""), []string{ver, v26, m, "nope"}, 404, "-32601"},
 		{"parse error", `{`, []string{ver, v26}, 400, "-32700"},
 		{"missing _meta", legacy, []string{ver, v26, m, "tools/list"}, 400, "-32602"},
@@ -567,7 +591,8 @@ func TestClientRedirectPolicy(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", inner)
 	mux.Handle("/same", http.RedirectHandler("/mcp", http.StatusTemporaryRedirect))
-	mux.Handle("/get", http.RedirectHandler("/mcp", http.StatusFound))
+	mux.Handle("/get", http.RedirectHandler("/landing", http.StatusFound))
+	mux.HandleFunc("/landing", func(_ http.ResponseWriter, r *http.Request) { t.Errorf("followed the redirect with a %s", r.Method) })
 	mux.Handle("/other", http.RedirectHandler(other.URL, http.StatusPermanentRedirect))
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
@@ -705,6 +730,29 @@ func TestParamHeaderLimits(t *testing.T) {
 	// Depth alone is fine in a schema without annotations.
 	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1))); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestListAllPageLimit(t *testing.T) {
+	page := 0
+	cc := &clientCore{c: rpcFunc(func(outbound) string { page++; return fmt.Sprintf(`{"nextCursor":"%d"}`, page) })}
+	if _, err := listAll[Tool](t.Context(), cc, "tools/list", "tools"); err == nil || page != maxListPages {
+		t.Errorf("%v after %d pages", err, page)
+	}
+}
+
+// A 401 is an answer, not a sign of a legacy server.
+func TestInitializeDoesNotFallBackAfter401(t *testing.T) {
+	srv := NewServer("u", "1")
+	srv.SetAuthToken("k")
+	requests := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		srv.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	if _, err := NewHTTPClient(ts.URL).Initialize(t.Context(), "c", "1"); !errors.Is(err, ErrUnauthorized) || requests != 1 {
+		t.Errorf("%v after %d requests", err, requests)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
 
 // JSONRPCRequest is a JSON-RPC 2.0 request.
@@ -130,6 +131,11 @@ func isEmptyArray(raw json.RawMessage) bool {
 func parseMessage(msg []byte) (*request, *JSONRPCError) {
 	invalid := func(id any) *JSONRPCError {
 		return NewJSONRPCError(id, ErrCodeInvalidRequest, "Invalid Request")
+	}
+	// JSON is UTF-8. encoding/json would quietly replace bad bytes, so what
+	// we act on could differ from what a gateway in front of us saw.
+	if !utf8.Valid(msg) {
+		return nil, NewJSONRPCError(nil, ErrCodeParse, "Parse error")
 	}
 	obj, err := decodeObject(msg)
 	if err != nil {

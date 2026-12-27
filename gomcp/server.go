@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultMaxRequestBytes caps a single inbound JSON-RPC message when
@@ -200,15 +201,11 @@ func (s *Server) SetAllowedOrigins(origins []string) {
 // Invalid x-mcp-header annotations are reported on stderr and not enforced;
 // conforming HTTP clients will refuse to use such a tool.
 func (s *Server) AddTool(tool Tool) {
-	switch schema := tool.InputSchema.(type) {
-	case nil:
+	if tool.InputSchema == nil {
 		tool.InputSchema = InputSchema{}
-	case *InputSchema: // enforced like the value it points to
-		tool.InputSchema = InputSchema{}
-		if schema != nil {
-			tool.InputSchema = *schema
-		}
 	}
+	tool.InputSchema = normalizeSchema(tool.InputSchema)
+	tool.OutputSchema = normalizeSchema(tool.OutputSchema)
 	var err error
 	if tool.paramHeaders, err = paramHeadersFromSchema(tool.InputSchema); err != nil {
 		fmt.Fprintf(os.Stderr, "gomcp: tool %q: %v\n", tool.Name, err)
@@ -689,7 +686,7 @@ func (s *Server) handleToolsCall(ctx context.Context, req *request) (any, *JSONR
 // is JSON. Before 2026-07-28 only an object was allowed.
 func structuredContent(text string, modern bool) json.RawMessage {
 	text = strings.TrimSpace(text)
-	if !json.Valid([]byte(text)) || !modern && text[0] != '{' {
+	if !json.Valid([]byte(text)) || !utf8.ValidString(text) || !modern && text[0] != '{' {
 		return nil
 	}
 	return json.RawMessage(text)

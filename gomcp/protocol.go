@@ -89,7 +89,8 @@ func isSupportedProtocolVersion(v string) bool {
 // legacy initialize handshake. A supported legacy version is echoed so
 // older clients keep seeing the revision they asked for. Anything else
 // (empty, unknown, or 2026-07-28, which has no handshake) falls back to the
-// server's configured version, capped at LatestLegacyProtocolVersion.
+// server's configured version, or to LatestLegacyProtocolVersion when that
+// is itself 2026-07-28.
 func negotiateProtocolVersion(requested, fallback string) string {
 	if isSupportedProtocolVersion(requested) && requested != ProtocolVersion20260728 {
 		return requested

@@ -44,6 +44,7 @@ Server.run()  ← dispatch loop
 | `gomcp/httpserver.go` | MCP Streamable HTTP transport (`Handler`, `ListenAndServe`, `Serve`); pluggable auth and the public well-known endpoint |
 | `gomcp/client.go` | MCP client (`Client` interface, `NewHTTPClient`, `NewStdioClient`); `SetAuthProvider`, typed `AuthError` |
 | `gomcp/hardening_test.go`, `gomcp/stdio_client_hardening_test.go` | Regression tests for wire conformance and security fixes |
+| `gomcp/fuzz_test.go` | Fuzz targets stating the wire contract as invariants; commit any failing input it writes to `testdata/fuzz` |
 | `gomcp/server_test.go` | Unit + integration tests (pipe-based) |
 | `gomcp/protocol_test.go` | 2026-07-28 + security tests |
 | `gomcp/httpserver_test.go`, `gomcp/client_test.go`, `gomcp/http_e2e_test.go` | HTTP transport, client, and loopback E2E tests |
@@ -59,7 +60,7 @@ Server.run()  ← dispatch loop
 - **Bad input never kills the loop.** A malformed line is answered in-band and the server keeps serving; `RunWithIO` returns only on EOF or a read/write failure.
 - **Inbound messages are size-capped.** One line may carry at most `Server.MaxRequestBytes` bytes (default `DefaultMaxRequestBytes`, 10 MiB; negative disables — not recommended). An oversized line is answered with `-32600` (id null), its remainder discarded, and the loop keeps serving — a single line can never exhaust memory.
 - **Go naming.** Exported types are PascalCase. Unexported internals are camelCase. Test functions are `TestXxx`.
-- **Protocol versions.** Default is `2026-07-28`. Legacy `initialize` still works and echoes `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25` when the client asks for them, and never answers above `2025-11-25`. A 2026-07-28 request must carry protocolVersion and clientCapabilities in `_meta`; `initialize` and `ping` do not exist in that era. 2026-only fields (`resultType`, `ttlMs`, `cacheScope`, result `_meta`) are emitted only when the request declares `2026-07-28`.
+- **Protocol versions.** Default is `2026-07-28`. Legacy `initialize` still works and echoes `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25` when the client asks for them, and otherwise answers `2025-11-25` (or the version set with `SetProtocolVersion`), never `2026-07-28`. A 2026-07-28 request must carry protocolVersion and clientCapabilities in `_meta`; `initialize` and `ping` do not exist in that era. 2026-only fields (`resultType`, `ttlMs`, `cacheScope`, result `_meta`) are emitted only when the request declares `2026-07-28`.
 - **Headers never contradict the body.** Over HTTP a 2026-07-28 request must mirror version, method, name, and `x-mcp-header` arguments into headers; any mismatch is `400` + `-32020`. Older requests need not send these headers, but are rejected the same way if one contradicts the body. Gateways authorize on those headers, so do not relax this.
 - **Arguments are checked before handlers run.** Top-level `Required` and primitive types from `InputSchema`; required prompt arguments too.
 - **The client trusts no server.** Responses, paginated totals, and schema walks are capped, ids checked, and cross-origin redirects refused. Keep every cost proportional to the bytes received.
@@ -76,6 +77,9 @@ go test ./gomcp/ -v
 
 # E2E only (requires Go in PATH)
 go test ./gomcp/ -run TestE2E -v
+
+# Fuzz one contract (targets are in fuzz_test.go; seeds run with every go test)
+go test ./gomcp/ -run '^$' -fuzz '^FuzzServerContract$' -fuzztime 60s
 ```
 
 ## Building an MCP server with this

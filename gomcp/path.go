@@ -23,6 +23,7 @@ import (
 // SafeJoin is a check, not an open: a concurrent writer can still replace a
 // path component between this call and a later os.Open. When other processes
 // can write to the tree, use os.OpenRoot instead, which has no such window.
+// Prefer it on Windows too, where directory junctions are not resolved here.
 func SafeJoin(root, userPath string) (string, error) {
 	if strings.ContainsRune(userPath, 0) {
 		return "", fmt.Errorf("invalid path")
@@ -50,16 +51,17 @@ func SafeJoin(root, userPath string) (string, error) {
 		cleaned = filepath.Clean(filepath.Join(root, userPath))
 	}
 
-	if err := underRoot(root, cleaned); err != nil {
-		return "", fmt.Errorf("path escapes root directory: %s", userPath)
-	}
-
-	// Compare fully resolved paths, so neither a link planted inside root nor
-	// a root that is itself reached through a link confuses the check.
 	realRoot, err := resolveExisting(root)
 	if err != nil {
 		return "", fmt.Errorf("resolve root directory: %w", err)
 	}
+	// An absolute path may also start from the resolved root, which is what
+	// an earlier SafeJoin returned.
+	if underRoot(root, cleaned) != nil && !(filepath.IsAbs(userPath) && underRoot(realRoot, cleaned) == nil) {
+		return "", fmt.Errorf("path escapes root directory: %s", userPath)
+	}
+	// Compare fully resolved paths, so neither a link planted inside root nor
+	// a root that is itself reached through a link confuses the check.
 	resolved, err := resolveExisting(cleaned)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve path: %s", userPath)

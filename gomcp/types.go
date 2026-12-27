@@ -183,17 +183,31 @@ type InputSchema struct {
 	Required   []string            `json:"required,omitempty"`
 }
 
-// MarshalJSON keeps the zero value a valid JSON Schema: a nil Properties map
-// would otherwise encode as null, which strict clients reject.
-func (s InputSchema) MarshalJSON() ([]byte, error) {
-	type plain InputSchema
+// normalizeSchema completes an InputSchema so that it encodes as a valid JSON
+// Schema: a nil Properties map would become null, which strict clients
+// reject. Schemas of any other type pass through untouched.
+//
+// This is not a MarshalJSON method, because a struct embedding InputSchema to
+// add keywords would inherit it and lose those keywords.
+func normalizeSchema(schema any) any {
+	var s InputSchema
+	switch v := schema.(type) {
+	case InputSchema:
+		s = v
+	case *InputSchema:
+		if v != nil {
+			s = *v
+		}
+	default:
+		return schema
+	}
 	if s.Type == "" {
 		s.Type = "object"
 	}
 	if s.Properties == nil {
 		s.Properties = map[string]Property{}
 	}
-	return json.Marshal(plain(s))
+	return s
 }
 
 // validate checks args against the schema's required list and property types.

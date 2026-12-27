@@ -258,7 +258,7 @@ type ToolHandler func(ctx context.Context, args map[string]any) (string, error)
 ```
 
 - **Arguments are checked first.** With a `gomcp.InputSchema`, missing `Required` arguments and values of the wrong primitive type are answered as a tool error (`isError: true`) without running the handler. Only `Required` and top-level types are checked: not nested objects. Any other schema value is advertised as is and left to your handler to enforce.
-- **Structured output.** With an `OutputSchema` set, a handler that returns JSON also gets it emitted as `structuredContent`.
+- **Structured output.** With an `OutputSchema` set, a handler that returns JSON also gets it emitted as `structuredContent` (for clients older than 2026-07-28, only if it is an object).
 - **Header mirroring.** `Property{Type: "string", Header: "Region"}` (`x-mcp-header`) makes 2026-07-28 HTTP clients repeat that argument as `Mcp-Param-Region`, so a gateway can route on it. The server rejects requests where the two disagree.
 
 ### `srv.AddResource(res Resource)`
@@ -316,7 +316,7 @@ Starts the server loop. Reads JSON-RPC 2.0 from `os.Stdin`, writes responses to 
 
 Serves the same JSON-RPC dispatch over the MCP **Streamable HTTP** transport. Each `POST` carries one JSON-RPC message; responses are `application/json` or SSE (when the client's `Accept` prefers it), notifications get `202`, and anything but `POST` (with a JSON body) is `405`/`415`. Reuses `MaxRequestBytes` and `HandlerTimeout`. Stateless — no session management, no server-initiated streams.
 
-A `2026-07-28` request must carry `MCP-Protocol-Version`, `Mcp-Method`, and (for calls and reads) `Mcp-Name` headers that match its body; a mismatch is `400` with JSON-RPC error `-32020`. Its malformed requests get `400` and unknown methods `404`. For older clients, protocol errors stay `200` with a JSON-RPC error body.
+A `2026-07-28` request must carry `MCP-Protocol-Version`, `Mcp-Method`, and (for calls and reads) `Mcp-Name` headers that match its body; a mismatch is `400` with JSON-RPC error `-32020`. It also gets `400` when it cannot be parsed or its `_meta` is incomplete, and `404` for an unknown method; every other error, bad params included, is a JSON-RPC error with status `200`. For older clients all errors are, except that an unsupported version or a contradicting header is `400`.
 
 Older clients do not send these headers, so a gateway that authorizes on them must refuse requests that lack them. When any request does carry one, it may not contradict the body.
 
@@ -418,7 +418,7 @@ Optional natural-language guidance returned by `initialize` and `server/discover
 
 Resolves a model-supplied path against a root directory and rejects traversal, absolute escapes, and symlink escapes, including symlinked parents of files that do not exist yet and dangling links. Returns the path with symlinks resolved, so do not compare it textually with an unresolved `root`.
 
-The check happens before you open the file. If someone hostile can create symlinks inside `root` while you run, use [`os.OpenRoot`](https://pkg.go.dev/os#OpenRoot) instead.
+The check happens before you open the file. If someone hostile can create symlinks inside `root` while you run, use [`os.OpenRoot`](https://pkg.go.dev/os#OpenRoot) instead. Prefer it on Windows too, where `SafeJoin` does not resolve directory junctions.
 
 ### `srv.RunContext(ctx) error` / `srv.RunWithIOContext(ctx, r, w) error`
 

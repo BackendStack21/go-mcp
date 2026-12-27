@@ -28,10 +28,11 @@ import (
 //
 // A 2026-07-28 request must carry MCP-Protocol-Version, Mcp-Method, and
 // Mcp-Name headers (plus Mcp-Param-* for annotated arguments) that agree with
-// its body; otherwise it gets 400 with a -32020 error. Its protocol errors
-// also carry an HTTP status: 400, or 404 for an unknown method. For older
-// clients those stay 200 with a JSON-RPC error, except that an unsupported
-// MCP-Protocol-Version header is a 400.
+// its body; otherwise it gets 400 with a -32020 error. It also gets 400 when
+// it cannot be parsed or its _meta is incomplete, and 404 for an unknown
+// method. Every other error, bad params included, is a JSON-RPC error with
+// status 200. For older clients all errors are, except that a wrong or
+// unsupported version or a contradicting header is a 400.
 //
 // Message size and handler behavior follow the Server's existing settings
 // (MaxRequestBytes, HandlerTimeout).
