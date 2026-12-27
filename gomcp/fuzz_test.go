@@ -361,7 +361,7 @@ func FuzzHTTPClientResponse(f *testing.F) {
 // Whatever a stdio server prints, a waiting call ends exactly once.
 func FuzzStdioClientReader(f *testing.F) {
 	for _, s := range []string{
-		`{"id":1,"result":{}}`, `{"id":null,"error":{}}`, `{"id":1,"method":"ping"}`, "\n\n{\n", `{"id":"1"}` + "\n" + `{"id":1.0}`, `null`,
+		`{"id":1,"result":{}}`, `{"id":null,"error":{"code":-32600}}`, `{"id":null,"error":{"code":1}}`, `{"id":1,"method":"ping"}`, "\n\n{\n", `{"id":"1"}` + "\n" + `{"id":1.0}`, `null`,
 	} {
 		f.Add([]byte(s))
 	}

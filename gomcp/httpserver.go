@@ -35,6 +35,9 @@ import (
 // status 200. For older clients all errors are, except that a wrong or
 // unsupported version or a contradicting header is a 400.
 //
+// ListenAndServe and Serve time out slow clients. When mounting the Handler on
+// an http.Server of your own, set its ReadTimeout and WriteTimeout.
+//
 // Message size and handler behavior follow the Server's existing settings
 // (MaxRequestBytes, HandlerTimeout).
 func (s *Server) Handler() http.Handler {
@@ -48,7 +51,9 @@ const (
 	defaultReadHeaderTimeout = 10 * time.Second
 	defaultReadTimeout       = 30 * time.Second
 	defaultIdleTimeout       = 120 * time.Second
-	defaultWriteTimeout      = 60 * time.Second // per chunk of a response
+	defaultWriteTimeout      = 60 * time.Second // plus one second per minWriteRate bytes
+
+	minWriteRate = 32 << 10 // bytes per second
 )
 
 // newHTTPServer builds the http.Server used by ListenAndServe and Serve.
@@ -83,6 +88,8 @@ func (s *Server) Serve(l net.Listener) error {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	boundWrite(w, r, 0) // for the short replies below; writeRPC starts afresh
+
 	s.mu.RLock()
 	authToken := s.authToken
 	allowedOrigins := s.allowedOrigins
@@ -202,33 +209,26 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // the client prefers that.
 func writeRPC(w http.ResponseWriter, r *http.Request, code int, resp any) {
 	body := encodeResponse(resp)
+	boundWrite(w, r, len(body))
 	if code == http.StatusOK && wantsSSE(r.Header.Get("Accept")) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(code)
-		writeBody(w, r, []byte(fmt.Sprintf("event: message\ndata: %s\n\n", body)))
+		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", body)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	writeBody(w, r, append(body, '\n'))
+	_, _ = w.Write(append(body, '\n'))
 }
 
-// writeBody writes b. On our own http.Server a client that stops reading is
-// cut off, so it cannot pin the connection; one that is merely slow is not,
-// since every chunk renews the deadline. net/http clears it afterwards.
-func writeBody(w http.ResponseWriter, r *http.Request, b []byte) {
-	const chunk = 64 << 10
-	own := r.Context().Value(ownServerKey{}) != nil
-	for len(b) > 0 {
-		if own {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
-		}
-		n, err := w.Write(b[:min(chunk, len(b))])
-		if err != nil {
-			return
-		}
-		b = b[n:]
+// boundWrite limits how long a client may take to read a response of size
+// bytes, so that one that stops reading cannot pin the connection. A large
+// response gets time in proportion. It applies only on our own http.Server.
+func boundWrite(w http.ResponseWriter, r *http.Request, size int) {
+	if r.Context().Value(ownServerKey{}) != nil {
+		allowed := defaultWriteTimeout + time.Duration(size/minWriteRate)*time.Second
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(allowed))
 	}
 }
 

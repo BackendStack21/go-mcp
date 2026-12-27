@@ -212,15 +212,17 @@ func TestStdioNullIDErrorAttribution(t *testing.T) {
 
 	c := shellServer(t, `read a; read cancelled; read b; `+tooLarge+`
 echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"mine"}]}}'; read c`)
-	timeOut(c, big)
+	timeOut(c, big) // the server goes on to refuse this one
 	if out, err := c.CallTool(shortCtx(t), "t", nil); err != nil || out != "mine" {
 		t.Errorf("small after big: %q, %v", out, err)
 	}
 
-	c = shellServer(t, `read a; read cancelled; read b; `+tooLarge+`; read c`)
+	// An error that is not about reading a request belongs to nobody.
+	c = shellServer(t, `read a; read cancelled; read b
+echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"what is cancelled?"}}'; `+tooLarge+`; read c`)
 	timeOut(c, nil)
 	var re *RPCError
-	if _, err := c.CallTool(shortCtx(t), "t", big); !errors.As(err, &re) {
+	if _, err := c.CallTool(shortCtx(t), "t", big); !errors.As(err, &re) || re.Code != ErrCodeInvalidRequest {
 		t.Errorf("big after small: %v", err)
 	}
 }

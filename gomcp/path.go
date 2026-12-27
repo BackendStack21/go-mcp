@@ -81,8 +81,9 @@ func SafeJoin(root, userPath string) (string, error) {
 // bounded by what exists on disk, not by the length of a hostile path.
 func resolveExisting(path string) (string, error) {
 	sep := string(os.PathSeparator)
-	existing := filepath.VolumeName(path) + sep
-	rest := strings.TrimPrefix(path, existing)
+	volume := filepath.VolumeName(path)
+	existing := volume + sep
+	rest := strings.TrimLeft(path[len(volume):], sep) // a bare UNC share has no separator
 	for rest != "" {
 		name, tail, _ := strings.Cut(rest, sep)
 		next := filepath.Join(existing, name)

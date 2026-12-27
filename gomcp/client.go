@@ -154,9 +154,8 @@ const (
 	maxListPages = 1000
 	// maxCursorBytes keeps cursors, which are remembered, from adding up.
 	maxCursorBytes = 64 << 10
-	// maxListItems is needed besides the byte limit because "{}" decodes
-	// into a struct a hundred times its size.
-	maxListItems = 100_000
+	// maxJSONValues bounds what one list or prompt decodes into.
+	maxJSONValues = 1_000_000
 )
 
 // clientCore implements the Client methods over any rpcCaller.
@@ -235,7 +234,8 @@ func (cc *clientCore) Initialize(ctx context.Context, clientName, clientVersion 
 		res, herr = cc.discover(ctx, info)
 	}
 	if herr != nil {
-		return nil, fmt.Errorf("%w (server/discover probe: %w)", herr, err)
+		// %v: the caller should match on the handshake's error alone.
+		return nil, fmt.Errorf("%w (server/discover probe: %v)", herr, err)
 	}
 	return res, nil
 }
@@ -296,11 +296,12 @@ func (cc *clientCore) NotifyInitialized(ctx context.Context) error {
 }
 
 // listAll follows nextCursor until the server runs out of pages. All pages
-// together may be as large as one response, and hold maxListItems items.
+// together may be as large as one response, and hold maxJSONValues values.
 func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]T, error) {
 	all := []T{}
 	var cursor json.RawMessage // opaque, so echoed exactly as received
 	var total int64
+	budget := maxJSONValues
 	seen := map[string]bool{}
 	for page := 0; page < maxListPages; page++ {
 		params := map[string]any{}
@@ -315,10 +316,11 @@ func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]
 		if total += int64(len(raw)); total > MaxResponseBytes {
 			return nil, fmt.Errorf("%s: pages exceed %d bytes in total", method, MaxResponseBytes)
 		}
-		var err error
-		if all, err = appendItems(all, raw); err != nil {
+		var items []T
+		if err := decodeBounded(raw, &budget, &items); err != nil {
 			return nil, fmt.Errorf("decode result: %w", err)
 		}
+		all = append(all, items...)
 
 		cursor = res["nextCursor"]
 		if c := string(cursor); c == "" || c == "null" || c == `""` {
@@ -335,27 +337,28 @@ func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]
 	return nil, fmt.Errorf("%s: more than %d pages", method, maxListPages)
 }
 
-// appendItems decodes a JSON array one element at a time, so that the item
-// limit applies before the memory is spent. Missing and null are empty.
-func appendItems[T any](all []T, raw json.RawMessage) ([]T, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return all, nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
-		return nil, errors.New("not an array")
-	}
-	for dec.More() {
-		if len(all) >= maxListItems {
-			return nil, fmt.Errorf("more than %d items", maxListItems)
+// decodeBounded decodes raw, charging the JSON values in it to budget. A
+// limit on bytes alone does not bound memory: "{}" takes two, but decodes
+// into a map or struct a hundred times that size.
+func decodeBounded(raw json.RawMessage, budget *int, out any) error {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c == '"':
+			inString = !inString
+		case inString && c == '\\':
+			i++
+		case !inString && (c == ',' || c == '{' || c == '['):
+			*budget--
 		}
-		var item T
-		if err := dec.Decode(&item); err != nil {
-			return nil, err
-		}
-		all = append(all, item)
 	}
-	return all, nil
+	if *budget < 0 {
+		return fmt.Errorf("more than %d JSON values", maxJSONValues)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, out)
 }
 
 func (cc *clientCore) ListTools(ctx context.Context) ([]Tool, error) {
@@ -406,9 +409,9 @@ func (cc *clientCore) CallTool(ctx context.Context, name string, args map[string
 	bindings := cc.toolBindings(name)
 	err := cc.request(ctx, "tools/call", params, bindings, &res)
 	var re *RPCError
-	if cc.http && errors.As(err, &re) && re.Code == ErrCodeHeaderMismatch {
-		// The tool's header annotations are unknown or stale. The call was
-		// refused before it ran, so refresh them and try once more.
+	if cc.http && (errors.As(err, &re) && re.Code == ErrCodeHeaderMismatch || errors.Is(err, errUnsendable)) {
+		// The tool's header annotations may be unknown or stale. The call
+		// was refused before it ran, so refresh them and try once more.
 		if _, lerr := cc.ListTools(ctx); lerr == nil {
 			if fresh := cc.toolBindings(name); !reflect.DeepEqual(fresh, bindings) {
 				err = cc.request(ctx, "tools/call", params, fresh, &res)
@@ -453,7 +456,7 @@ func (cc *clientCore) ListPrompts(ctx context.Context) ([]Prompt, error) {
 
 func (cc *clientCore) GetPrompt(ctx context.Context, name string, args map[string]any) ([]PromptMessage, error) {
 	var res struct {
-		Messages []PromptMessage `json:"messages"`
+		Messages json.RawMessage `json:"messages"`
 	}
 	params := map[string]any{"name": name}
 	if len(args) > 0 {
@@ -462,7 +465,12 @@ func (cc *clientCore) GetPrompt(ctx context.Context, name string, args map[strin
 	if err := cc.request(ctx, "prompts/get", params, nil, &res); err != nil {
 		return nil, err
 	}
-	return res.Messages, nil
+	var messages []PromptMessage
+	budget := maxJSONValues
+	if err := decodeBounded(res.Messages, &budget, &messages); err != nil {
+		return nil, fmt.Errorf("decode result: %w", err)
+	}
+	return messages, nil
 }
 
 // --- HTTP transport ---
@@ -892,6 +900,9 @@ type stdioReply struct {
 // after its stdin closes, before killing it.
 const stdioCloseGrace = 2 * time.Second
 
+// maxAbandoned bounds the record of requests a server never answers.
+const maxAbandoned = 1024
+
 // NewStdioClient starts the server binary at path (with optional args) and
 // connects over stdio.
 func NewStdioClient(path string, args ...string) (*StdioClient, error) {
@@ -941,7 +952,9 @@ func (c *StdioClient) readLoop(r io.Reader) {
 		var env struct {
 			ID     json.RawMessage `json:"id"`
 			Method *string         `json:"method"`
-			Error  json.RawMessage `json:"error"`
+			Error  *struct {
+				Code int `json:"code"`
+			} `json:"error"`
 		}
 		if json.Unmarshal(line, &env) != nil || env.Method != nil {
 			continue
@@ -949,7 +962,8 @@ func (c *StdioClient) readLoop(r io.Reader) {
 		var ch chan stdioReply
 		if id, ok := parseResponseID(env.ID); ok {
 			ch = c.takePending(id)
-		} else if len(env.Error) > 0 && (len(env.ID) == 0 || string(env.ID) == "null") {
+		} else if env.Error != nil && (len(env.ID) == 0 || string(env.ID) == "null") &&
+			(env.Error.Code == ErrCodeInvalidRequest || env.Error.Code == ErrCodeParse) {
 			ch = c.takeUnreadable()
 		}
 		if ch != nil {
@@ -958,19 +972,13 @@ func (c *StdioClient) readLoop(r io.Reader) {
 	}
 }
 
-// takePending removes and returns the channel waiting on id, if any. The
-// server reads our lines in order, so a reply also shows that it will not
-// complain about an earlier one any more.
+// takePending removes and returns the channel waiting on id, if any.
 func (c *StdioClient) takePending(id int64) chan stdioReply {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
 	call := c.pending[id]
 	delete(c.pending, id)
-	for old := range c.abandoned {
-		if old <= id {
-			delete(c.abandoned, old)
-		}
-	}
+	delete(c.abandoned, id)
 	return call.reply
 }
 
@@ -981,7 +989,9 @@ func (c *StdioClient) abandon(id int64) {
 	defer c.pendingMu.Unlock()
 	if call, waiting := c.pending[id]; waiting {
 		delete(c.pending, id)
-		c.abandoned[id] = call.size
+		if len(c.abandoned) < maxAbandoned {
+			c.abandoned[id] = call.size
+		}
 	}
 }
 

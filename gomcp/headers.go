@@ -84,7 +84,13 @@ type paramHeader struct {
 	path    []string // property names from the arguments root
 	name    string
 	integer bool
+	// ambiguous marks a header that several arguments claim. It cannot be
+	// checked, so a request must not carry it.
+	ambiguous bool
 }
+
+// errUnsendable reports an argument with no header form.
+var errUnsendable = errors.New("must be a string, a boolean, or an integer within ±(2^53-1), because the tool sends it in a header")
 
 // paramHeadersFromSchema collects the x-mcp-header annotations of an input
 // schema. An invalid annotation is an error: the spec has clients refuse such
@@ -110,15 +116,13 @@ func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 	for _, h := range out {
 		count[strings.ToLower(h.name)]++
 	}
-	valid := out[:0]
-	for _, h := range out {
-		if count[strings.ToLower(h.name)] > 1 { // one header cannot carry two arguments
+	for i, h := range out {
+		if count[strings.ToLower(h.name)] > 1 {
+			out[i].ambiguous = true
 			errs = append(errs, fmt.Errorf("duplicate %s %q", schemaHeaderKey, h.name))
-			continue
 		}
-		valid = append(valid, h)
 	}
-	return valid, errors.Join(errs...)
+	return out, errors.Join(errs...)
 }
 
 // walkSchema visits a schema node. reachable is true only along a chain of
@@ -320,8 +324,11 @@ func (s *Server) checkParamHeaders(h http.Header, tool string, req *request, req
 	}
 	for _, b := range bindings {
 		arg := b.lookup(args)
-		if arg == nil {
+		if arg == nil || b.ambiguous {
 			if len(h.Values(headerParamPrefix+b.name)) > 0 {
+				if b.ambiguous {
+					return fmt.Errorf("%s is claimed by several arguments", headerParamPrefix+b.name)
+				}
 				return fmt.Errorf("unexpected %s for an absent argument", headerParamPrefix+b.name)
 			}
 			continue
@@ -384,7 +391,7 @@ func setRequestHeaders(h http.Header, method string, params map[string]any, bind
 		}
 		v, ok := headerString(arg)
 		if !ok { // the server would refuse the call without saying why
-			return fmt.Errorf("argument %q must be a string, a boolean, or an integer within ±(2^53-1): the tool sends it in a header", strings.Join(bind.path, "."))
+			return fmt.Errorf("argument %q %w", strings.Join(bind.path, "."), errUnsendable)
 		}
 		h.Set(headerParamPrefix+bind.name, encodeHeaderValue(v))
 	}

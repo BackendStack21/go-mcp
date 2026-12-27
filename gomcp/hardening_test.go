@@ -487,13 +487,21 @@ func TestInvalidAnnotationKeepsOthersEnforced(t *testing.T) {
 	}
 }
 
-// Two arguments cannot share a header, so neither is enforced and the tool
-// stays callable.
-func TestDuplicateAnnotationsAreDropped(t *testing.T) {
-	got, err := paramHeadersFromSchema(InputSchema{Properties: map[string]Property{
-		"a": {Type: "string", Header: "R"}, "b": {Type: "string", Header: "r"}, "c": {Type: "string", Header: "C"}}})
-	if err == nil || len(got) != 1 || got[0].name != "C" {
-		t.Errorf("%+v, %v", got, err)
+// Two arguments cannot share a header. The tool stays callable, but only
+// without the header, which a gateway might have trusted.
+func TestDuplicateAnnotations(t *testing.T) {
+	srv := NewServer("d", "1")
+	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{
+		"a": {Type: "string", Header: "R"}, "b": {Type: "string", Header: "r"}}}))
+	headers := []string{"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t"}
+	for _, args := range []string{`{"a":"1","b":"2"}`, `{"a":"1"}`, `{"a":"1","b":"1"}`} {
+		body := modernReq("tools/call", `"name":"t","arguments":`+args)
+		if w := post(t, srv.Handler(), body, headers...); w.Code != 200 {
+			t.Errorf("%s without the header: %d %s", args, w.Code, w.Body)
+		}
+		if w := post(t, srv.Handler(), body, append(headers[:6:6], "Mcp-Param-R", "1")...); w.Code != 400 {
+			t.Errorf("%s with the header: %d %s", args, w.Code, w.Body)
+		}
 	}
 }
 
@@ -759,13 +767,28 @@ func TestParamHeaderLimits(t *testing.T) {
 	}
 }
 
-func TestListAllItemLimit(t *testing.T) {
-	for n, ok := range map[int]bool{maxListItems: true, maxListItems + 1: false} {
-		body := `{"tools":[` + strings.Repeat("{},", n-1) + `{}]}`
+// The byte limit does not bound memory by itself, wherever the values sit.
+func TestJSONValueLimit(t *testing.T) {
+	many := strings.Repeat("{},", maxJSONValues) + "{}"
+	for name, body := range map[string]string{
+		"items":  `{"prompts":[` + many + `]}`,
+		"nested": `{"prompts":[{"name":"p","arguments":[` + many + `]}]}`,
+	} {
 		cc := &clientCore{c: rpcFunc(func(outbound) string { return body })}
-		if tools, err := listAll[Tool](t.Context(), cc, "tools/list", "tools"); (err == nil) != ok || ok && len(tools) != n {
-			t.Errorf("%d items: %d, %v", n, len(tools), err)
+		if _, err := cc.ListPrompts(t.Context()); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
+	}
+	cc := &clientCore{c: rpcFunc(func(outbound) string {
+		return `{"messages":[{"role":"user","content":[` + many + `]}]}`
+	})}
+	if _, err := cc.GetPrompt(t.Context(), "p", nil); err == nil {
+		t.Error("GetPrompt: accepted")
+	}
+	// Punctuation inside strings is not structure.
+	budget, out := 3, []string{}
+	if err := decodeBounded(json.RawMessage(`["{[,\\\"{[,","\\\\"]`), &budget, &out); err != nil || budget != 1 {
+		t.Errorf("budget left = %d, %v", budget, err)
 	}
 }
 
@@ -826,6 +849,25 @@ func TestClientNamesUnsendableArgument(t *testing.T) {
 	}
 }
 
+// Bindings learned before the tool changed must not block it for good.
+func TestClientRefreshesStaleBindings(t *testing.T) {
+	srv := NewServer("s", "1")
+	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{"n": {Type: "integer", Header: "N"}}}))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	c := NewHTTPClient(ts.URL)
+	if _, err := c.Initialize(t.Context(), "c", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListTools(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{"n": {Type: "number"}}}))
+	if out, err := c.CallTool(t.Context(), "t", map[string]any{"n": 1.5}); err != nil || out != "ok" {
+		t.Errorf("CallTool = %q, %v", out, err)
+	}
+}
+
 // An application that mounts Handler keeps its own server's write timeout.
 func TestWriteDeadlineOnlyOnOwnServer(t *testing.T) {
 	srv := NewServer("w", "1")
@@ -839,19 +881,24 @@ func TestWriteDeadlineOnlyOnOwnServer(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"big"}}`)).WithContext(tc.ctx)
 		r.Header.Set("Content-Type", "application/json")
 		own.Handler.ServeHTTP(w, r)
-		// It is renewed as a large body makes progress.
-		if tc.want && w.set < 3 || !tc.want && w.set != 0 || w.Body.Len() < 1<<20 || !json.Valid(w.Body.Bytes()) {
-			t.Errorf("%s: deadline set %d times for %d bytes", name, w.set, w.Body.Len())
+		// 1 MiB earns 32 seconds on top of the base.
+		if left := time.Until(w.deadline); tc.want != (left > defaultWriteTimeout+20*time.Second) || !tc.want && !w.deadline.IsZero() {
+			t.Errorf("%s: deadline in %v", name, left)
+		}
+		w = &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		own.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(tc.ctx))
+		if w.Code != http.StatusMethodNotAllowed || w.deadline.IsZero() == tc.want {
+			t.Errorf("%s: %d with deadline %v", name, w.Code, w.deadline)
 		}
 	}
 }
 
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
-	set int
+	deadline time.Time
 }
 
-func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.set++; return nil }
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error { d.deadline = t; return nil }
 
 func TestListAllPageLimit(t *testing.T) {
 	page := 0
