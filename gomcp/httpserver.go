@@ -1,6 +1,7 @@
 package gomcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -57,8 +58,15 @@ func (s *Server) newHTTPServer() *http.Server {
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
 		ReadTimeout:       defaultReadTimeout,
 		IdleTimeout:       defaultIdleTimeout,
+		BaseContext: func(net.Listener) context.Context {
+			return context.WithValue(context.Background(), ownServerKey{}, true)
+		},
 	}
 }
+
+// ownServerKey marks requests that arrive through newHTTPServer. An
+// application that mounts Handler on its own http.Server sets its own limits.
+type ownServerKey struct{}
 
 // ListenAndServe starts an HTTP server on addr serving the MCP Streamable
 // HTTP transport. It blocks until the listener fails or the process exits.
@@ -194,9 +202,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // the client prefers that.
 func writeRPC(w http.ResponseWriter, r *http.Request, code int, resp any) {
 	body := encodeResponse(resp)
-	// Bound the write, not the handler, so a client that stops reading
-	// cannot pin the connection. net/http clears it after the request.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+	if r.Context().Value(ownServerKey{}) != nil {
+		// Bound the write, not the handler, so a client that stops reading
+		// cannot pin the connection. net/http clears it after the request.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+	}
 	if code == http.StatusOK && wantsSSE(r.Header.Get("Accept")) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")

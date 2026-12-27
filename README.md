@@ -342,7 +342,7 @@ out, _ := c.CallTool(ctx, "echo", map[string]any{"message": "hi"})
 Methods: `Initialize`, `NotifyInitialized`, `ListTools`, `CallTool`, `ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt`, `Close`.
 
 - `Initialize` works with both generations of server. Over HTTP it probes `server/discover` and falls back to the legacy handshake. Over stdio it does the reverse, because some legacy servers exit if anything precedes `initialize`; a server that speaks both therefore gets the legacy protocol there. `NotifyInitialized` is a no-op when the modern protocol was negotiated.
-- List methods follow `nextCursor` and return every page, up to 1000 pages and 64 MiB in total.
+- List methods follow `nextCursor` and return every page, up to 1000 pages, 100,000 items, and 64 MiB in total.
 - A server error is a `*gomcp.RPCError` (`Code`, `Message`, `Data`); use `errors.As`.
 - The HTTP client refuses redirects to another origin: tool arguments and credentials go only to the server you named.
 - `Close` on a stdio client gives the server two seconds to exit after stdin closes, then kills it.

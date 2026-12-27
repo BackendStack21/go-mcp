@@ -58,44 +58,48 @@ func SafeJoin(root, userPath string) (string, error) {
 	// An absolute path may also start from the resolved root, which is what
 	// an earlier SafeJoin returned.
 	if underRoot(root, cleaned) != nil && !(filepath.IsAbs(userPath) && underRoot(realRoot, cleaned) == nil) {
-		return "", fmt.Errorf("path escapes root directory: %s", userPath)
+		return "", fmt.Errorf("path escapes root directory: %s", clip(userPath))
 	}
 	// Compare fully resolved paths, so neither a link planted inside root nor
 	// a root that is itself reached through a link confuses the check.
 	resolved, err := resolveExisting(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("cannot resolve path: %s", userPath)
+		return "", fmt.Errorf("cannot resolve path: %s", clip(userPath))
 	}
 	if err := underRoot(realRoot, resolved); err != nil {
-		return "", fmt.Errorf("path escapes root directory: %s", userPath)
+		return "", fmt.Errorf("path escapes root directory: %s", clip(userPath))
 	}
 	return resolved, nil
 }
 
-// resolveExisting resolves symlinks in the longest existing prefix of path
-// and appends the components that do not exist yet. Any failure other than
-// "does not exist" is an error: a path that cannot be checked is not safe.
+// resolveExisting resolves symlinks in the longest existing prefix of path,
+// which must be clean and absolute, and appends the components that do not
+// exist yet. Any failure other than "does not exist" is an error: a path that
+// cannot be checked is not safe.
+//
+// It walks forward and stops at the first missing component, so the work is
+// bounded by what exists on disk, not by the length of a hostile path.
 func resolveExisting(path string) (string, error) {
-	rest := ""
-	for cur := path; ; {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			return filepath.Join(resolved, rest), nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
+	sep := string(os.PathSeparator)
+	existing := filepath.VolumeName(path) + sep
+	rest := strings.TrimPrefix(path, existing)
+	for rest != "" {
+		name, tail, _ := strings.Cut(rest, sep)
+		next := filepath.Join(existing, name)
+		if _, err := os.Lstat(next); errors.Is(err, fs.ErrNotExist) {
+			break
+		} else if err != nil {
 			return "", err
 		}
-		// The entry itself exists but its target does not: dangling link.
-		if _, lerr := os.Lstat(cur); lerr == nil {
-			return "", fmt.Errorf("dangling symlink: %s", cur)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return path, nil
-		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
+		existing, rest = next, tail
 	}
+	// The prefix passed Lstat, so if it "does not exist" now, it ends in a
+	// dangling symlink. That is an error like any other.
+	resolved, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, rest), nil
 }
 
 func underRoot(root, path string) error {

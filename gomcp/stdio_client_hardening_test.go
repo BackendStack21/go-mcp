@@ -193,3 +193,27 @@ func TestStdioQueuedCallsAreDropped(t *testing.T) {
 		t.Errorf("server received %d calls, want only the one already started", n)
 	}
 }
+
+// A null-id error may be about an earlier request that timed out. The next
+// call must not be blamed for it, since the server does run that one.
+func TestStdioNullIDErrorOfAbandonedCall(t *testing.T) {
+	t.Parallel()
+	c := shellServer(t, `read a; read cancelled; read b
+echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"too large"}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"mine"}]}}'
+read c
+echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"too large"}}'; read d`)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := c.CallTool(ctx, "big", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	if out, err := c.CallTool(shortCtx(t), "small", nil); err != nil || out != "mine" {
+		t.Fatalf("CallTool = %q, %v", out, err)
+	}
+	// With that settled, the next such error does belong to its call.
+	var re *RPCError
+	if _, err := c.CallTool(shortCtx(t), "big", nil); !errors.As(err, &re) {
+		t.Fatalf("err = %v", err)
+	}
+}

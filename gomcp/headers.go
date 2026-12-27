@@ -374,9 +374,15 @@ func setRequestHeaders(h http.Header, method string, params map[string]any, bind
 		return errors.New("arguments must be an object")
 	}
 	for _, bind := range bindings {
-		if v, ok := headerString(bind.lookup(args)); ok {
-			h.Set(headerParamPrefix+bind.name, encodeHeaderValue(v))
+		arg := bind.lookup(args)
+		if arg == nil {
+			continue // not sent
 		}
+		v, ok := headerString(arg)
+		if !ok { // the server would refuse the call without saying why
+			return fmt.Errorf("argument %q must be a string, a boolean, or an integer within ±(2^53-1): the tool sends it in a header", strings.Join(bind.path, "."))
+		}
+		h.Set(headerParamPrefix+bind.name, encodeHeaderValue(v))
 	}
 	return nil
 }

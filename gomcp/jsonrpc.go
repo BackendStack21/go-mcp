@@ -125,6 +125,10 @@ func isEmptyArray(raw json.RawMessage) bool {
 	return raw[0] == '[' && json.Unmarshal(raw, &list) == nil && len(list) == 0
 }
 
+// maxIDBytes caps a request id. Ids are echoed, and escaping can make the echo
+// six times larger than the id.
+const maxIDBytes = 1024
+
 // parseMessage decodes one inbound JSON-RPC message. It returns (nil, nil)
 // for a JSON-RPC response: this server sends no requests, so there is
 // nothing to correlate it with and the spec forbids answering it.
@@ -166,6 +170,9 @@ func parseMessage(msg []byte) (*request, *JSONRPCError) {
 		// MCP ids are strings or numbers. Null in particular is not a
 		// notification: the peer is waiting for an answer.
 		if c := raw[0]; c != '"' && c != '-' && (c < '0' || c > '9') {
+			return nil, invalid(nil)
+		}
+		if len(raw) > maxIDBytes {
 			return nil, invalid(nil)
 		}
 		req.id = raw

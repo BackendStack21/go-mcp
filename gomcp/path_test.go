@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // realTempDir is t.TempDir without symlinks (macOS puts it behind one), since
@@ -246,5 +247,19 @@ func TestSafeJoinRejectsUnresolvable(t *testing.T) {
 		if got, err := SafeJoin(root, p); err == nil {
 			t.Errorf("%q resolved to %q", p, got)
 		}
+	}
+}
+
+// The cost of a path must not grow with the square of its length: a tool
+// argument may be as long as a whole request.
+func TestSafeJoinLongPath(t *testing.T) {
+	root := realTempDir(t)
+	start := time.Now()
+	long := strings.Repeat("a/", 1<<20) + "b"
+	if got, err := SafeJoin(root, long); err != nil || got != filepath.Join(root, long) {
+		t.Errorf("err = %v", err)
+	}
+	if d := time.Since(start); d > 10*time.Second { // was hours
+		t.Errorf("took %v", d)
 	}
 }

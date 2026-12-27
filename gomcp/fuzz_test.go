@@ -410,14 +410,23 @@ func FuzzParamHeadersFromSchema(f *testing.F) {
 			return
 		}
 		h := http.Header{}
-		if err := setRequestHeaders(h, "tools/call", map[string]any{"name": "t", "arguments": decoded}, bindings); err != nil {
-			t.Fatal(err)
+		sendable := true
+		for _, b := range bindings {
+			if arg := b.lookup(decoded); arg != nil {
+				_, ok := headerString(arg)
+				sendable = sendable && ok
+			}
+		}
+		if err := setRequestHeaders(h, "tools/call", map[string]any{"name": "t", "arguments": decoded}, bindings); (err == nil) != sendable {
+			t.Fatalf("err = %v for %v", err, decoded)
+		} else if err != nil {
+			return
 		}
 		// What the client sends for a value is what the server accepts for it.
 		for _, b := range bindings {
 			v := h.Get(headerParamPrefix + b.name)
 			dec, ok := decodeHeaderValue(v)
-			if arg := b.lookup(decoded); !ok || v != "" && !b.matches(dec, arg) {
+			if arg := b.lookup(decoded); !ok || arg != nil && !b.matches(dec, arg) {
 				t.Fatalf("%s: sent %q for %v", b.name, v, arg)
 			}
 		}
@@ -495,6 +504,7 @@ func FuzzSafeJoin(f *testing.F) {
 	}
 	f.Cleanup(func() { root.Close() })
 
+	f.Add(strings.Repeat("a/", 1<<16)) // cost must not explode with length
 	f.Fuzz(func(t *testing.T, path string) {
 		got, err := SafeJoin(dir, path)
 		if err != nil {

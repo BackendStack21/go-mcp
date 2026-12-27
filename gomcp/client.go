@@ -154,6 +154,9 @@ const (
 	maxListPages = 1000
 	// maxCursorBytes keeps cursors, which are remembered, from adding up.
 	maxCursorBytes = 64 << 10
+	// maxListItems is needed besides the byte limit because "{}" decodes
+	// into a struct a hundred times its size.
+	maxListItems = 100_000
 )
 
 // clientCore implements the Client methods over any rpcCaller.
@@ -224,7 +227,17 @@ func (cc *clientCore) Initialize(ctx context.Context, clientName, clientVersion 
 	}
 	// Any other failure may just be a legacy server's way of not knowing
 	// server/discover. If the server is really down, this fails too.
-	return cc.handshake(ctx, info)
+	res, herr := cc.handshake(ctx, info)
+	var re *RPCError
+	if errors.As(herr, &re) && re.Code == ErrCodeMethodNotFound {
+		// No legacy server either, so the probe hit a passing problem,
+		// such as a slow start.
+		res, herr = cc.discover(ctx, info)
+	}
+	if herr != nil {
+		return nil, fmt.Errorf("%w (server/discover probe: %w)", herr, err)
+	}
+	return res, nil
 }
 
 // handshake performs the legacy initialize request.
@@ -283,7 +296,7 @@ func (cc *clientCore) NotifyInitialized(ctx context.Context) error {
 }
 
 // listAll follows nextCursor until the server runs out of pages. All pages
-// together may be as large as one response.
+// together may be as large as one response, and hold maxListItems items.
 func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]T, error) {
 	all := []T{}
 	var cursor json.RawMessage // opaque, so echoed exactly as received
@@ -298,16 +311,14 @@ func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]
 		if err := cc.request(ctx, method, params, nil, &res); err != nil {
 			return nil, err
 		}
-		var items []T
-		if raw, ok := res[key]; ok {
-			if total += int64(len(raw)); total > MaxResponseBytes {
-				return nil, fmt.Errorf("%s: pages exceed %d bytes in total", method, MaxResponseBytes)
-			}
-			if err := json.Unmarshal(raw, &items); err != nil {
-				return nil, fmt.Errorf("decode result: %w", err)
-			}
+		raw := res[key]
+		if total += int64(len(raw)); total > MaxResponseBytes {
+			return nil, fmt.Errorf("%s: pages exceed %d bytes in total", method, MaxResponseBytes)
 		}
-		all = append(all, items...)
+		var err error
+		if all, err = appendItems(all, raw); err != nil {
+			return nil, fmt.Errorf("decode result: %w", err)
+		}
 
 		cursor = res["nextCursor"]
 		if c := string(cursor); c == "" || c == "null" || c == `""` {
@@ -322,6 +333,29 @@ func listAll[T any](ctx context.Context, cc *clientCore, method, key string) ([]
 		seen[string(cursor)] = true
 	}
 	return nil, fmt.Errorf("%s: more than %d pages", method, maxListPages)
+}
+
+// appendItems decodes a JSON array one element at a time, so that the item
+// limit applies before the memory is spent. Missing and null are empty.
+func appendItems[T any](all []T, raw json.RawMessage) ([]T, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return all, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return nil, errors.New("not an array")
+	}
+	for dec.More() {
+		if len(all) >= maxListItems {
+			return nil, fmt.Errorf("more than %d items", maxListItems)
+		}
+		var item T
+		if err := dec.Decode(&item); err != nil {
+			return nil, err
+		}
+		all = append(all, item)
+	}
+	return all, nil
 }
 
 func (cc *clientCore) ListTools(ctx context.Context) ([]Tool, error) {
@@ -683,15 +717,19 @@ func (c *HTTPClient) notify(ctx context.Context, msg outbound) error {
 }
 
 // errorFromStatus turns a non-2xx response into an AuthError, the JSON-RPC
-// error in its body (2026-07-28 pairs those with 4xx), or a plain error.
+// error in its body (2026-07-28 pairs those with 4xx), or a plain error. A
+// proxy's own {"error": ...} body is none of ours and keeps its status.
 func errorFromStatus(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode == http.StatusUnauthorized {
 		return newAuthError(resp.Header, body)
 	}
-	var re *RPCError
-	if errors.As(decodeRPCResponse(body, nil), &re) {
-		return re
+	var env struct {
+		JSONRPC string    `json:"jsonrpc"`
+		Error   *RPCError `json:"error"`
+	}
+	if json.Unmarshal(body, &env) == nil && env.JSONRPC == "2.0" && env.Error != nil && env.Error.Code != 0 {
+		return env.Error
 	}
 	return fmt.Errorf("http %d: %s", resp.StatusCode, snippet(body))
 }
@@ -835,6 +873,7 @@ type StdioClient struct {
 
 	pendingMu  sync.Mutex
 	pending    map[int64]chan stdioReply
+	abandoned  int // requests sent, given up on, and not answered since
 	closed     bool
 	readerDone chan struct{}
 }
@@ -903,11 +942,15 @@ func (c *StdioClient) readLoop(r io.Reader) {
 		}
 		var ch chan stdioReply
 		if id, ok := parseResponseID(env.ID); ok {
-			ch = c.takePending(id)
+			if ch = c.takePending(id); ch == nil {
+				c.settleAbandoned()
+			}
 		} else if len(env.Error) > 0 && (len(env.ID) == 0 || string(env.ID) == "null") {
 			// The server could not read some request's id (it may have been
-			// too large). With one call waiting, it was that one.
-			ch = c.takeOnlyPending()
+			// too large). If only one is unanswered, it was that one.
+			if !c.settleAbandoned() {
+				ch = c.takeOnlyPending()
+			}
 		}
 		if ch != nil {
 			ch <- stdioReply{body: line} // buffered cap 1; never blocks
@@ -922,6 +965,29 @@ func (c *StdioClient) takePending(id int64) chan stdioReply {
 	ch := c.pending[id]
 	delete(c.pending, id)
 	return ch
+}
+
+// abandon gives up on a request that was sent, counting it as unanswered
+// unless its reply has already been delivered.
+func (c *StdioClient) abandon(id int64) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if _, waiting := c.pending[id]; waiting {
+		delete(c.pending, id)
+		c.abandoned++
+	}
+}
+
+// settleAbandoned counts one abandoned request as answered. It reports
+// whether there was one.
+func (c *StdioClient) settleAbandoned() bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.abandoned == 0 {
+		return false
+	}
+	c.abandoned--
+	return true
 }
 
 // takeOnlyPending is takePending for when exactly one call is waiting.
@@ -1014,8 +1080,11 @@ func (c *StdioClient) call(ctx context.Context, msg outbound, out any) error {
 	// initialize is the one request that may not be cancelled.
 	cancellable := msg.method != "initialize"
 	if started, err := c.write(ctx, payload); err != nil {
-		if started && ctx.Err() != nil && cancellable {
-			c.cancelRequest(id)
+		if started && ctx.Err() != nil {
+			c.abandon(id)
+			if cancellable {
+				c.cancelRequest(id)
+			}
 		}
 		return err
 	}
@@ -1023,6 +1092,7 @@ func (c *StdioClient) call(ctx context.Context, msg outbound, out any) error {
 	select {
 	case reply = <-ch:
 	case <-ctx.Done():
+		c.abandon(id)
 		if cancellable {
 			c.cancelRequest(id)
 		}

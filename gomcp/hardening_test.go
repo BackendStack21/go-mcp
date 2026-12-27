@@ -104,6 +104,7 @@ func TestErrorsDoNotAmplifyInput(t *testing.T) {
 	srv := NewServer("e", "1")
 	huge := strings.Repeat("<", 1<<20)
 	for _, in := range []string{
+		`{"jsonrpc":"2.0","id":"` + huge + `","method":"ping"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"` + huge + `"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + huge + `"}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"` + huge + `"}}`,
@@ -732,6 +733,98 @@ func TestParamHeaderLimits(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestListAllItemLimit(t *testing.T) {
+	for n, ok := range map[int]bool{maxListItems: true, maxListItems + 1: false} {
+		body := `{"tools":[` + strings.Repeat("{},", n-1) + `{}]}`
+		cc := &clientCore{c: rpcFunc(func(outbound) string { return body })}
+		if tools, err := listAll[Tool](t.Context(), cc, "tools/list", "tools"); (err == nil) != ok || ok && len(tools) != n {
+			t.Errorf("%d items: %d, %v", n, len(tools), err)
+		}
+	}
+}
+
+// A proxy's error page keeps its status even if it looks a bit like ours.
+func TestHTTPErrorKeepsStatus(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"error":{"message":"upstream down","type":"x"}}`)
+	}))
+	defer ts.Close()
+	_, err := NewHTTPClient(ts.URL).ListTools(t.Context())
+	if err == nil || !strings.HasPrefix(err.Error(), "http 503") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// One hiccup must not make a 2026-07-28 server look like a legacy one.
+func TestInitializeRetriesDiscover(t *testing.T) {
+	h := NewServer("m", "1").Handler()
+	for failures, ok := range map[int]bool{1: true, 9: false} {
+		seen := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Mcp-Method") == "" { // a modern-only server
+				var req struct{ ID json.RawMessage }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}`, req.ID)
+				return
+			}
+			if seen++; seen <= failures {
+				http.Error(w, "warming up", http.StatusServiceUnavailable)
+				return
+			}
+			h.ServeHTTP(w, r)
+		}))
+		res, err := NewHTTPClient(ts.URL).Initialize(t.Context(), "c", "1")
+		if ok && (err != nil || res.ProtocolVersion != ProtocolVersion20260728) || !ok && (err == nil || !strings.Contains(err.Error(), "warming up")) {
+			t.Errorf("%d failures: %+v, %v", failures, res, err)
+		}
+		ts.Close()
+	}
+}
+
+// An argument that cannot be mirrored into its header is named, not turned
+// into a header mismatch from the server.
+func TestClientNamesUnsendableArgument(t *testing.T) {
+	srv := NewServer("n", "1")
+	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{"n": {Type: "integer", Header: "N"}}}))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	c := NewHTTPClient(ts.URL)
+	if _, err := c.Initialize(t.Context(), "c", "1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []any{1.5, int64(1) << 60, []int{1}} {
+		if _, err := c.CallTool(t.Context(), "t", map[string]any{"n": bad}); err == nil || !strings.Contains(err.Error(), `argument "n"`) {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+}
+
+// An application that mounts Handler keeps its own server's write timeout.
+func TestWriteDeadlineOnlyOnOwnServer(t *testing.T) {
+	srv := NewServer("w", "1")
+	own := srv.newHTTPServer()
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		want bool
+	}{"mounted": {t.Context(), false}, "own": {own.BaseContext(nil), true}} {
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(testPing)).WithContext(tc.ctx)
+		r.Header.Set("Content-Type", "application/json")
+		own.Handler.ServeHTTP(w, r)
+		if w.set != tc.want {
+			t.Errorf("%s: deadline set = %v", name, w.set)
+		}
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	set bool
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(time.Time) error { d.set = true; return nil }
 
 func TestListAllPageLimit(t *testing.T) {
 	page := 0
