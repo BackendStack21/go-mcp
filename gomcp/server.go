@@ -200,8 +200,14 @@ func (s *Server) SetAllowedOrigins(origins []string) {
 // Invalid x-mcp-header annotations are reported on stderr and not enforced;
 // conforming HTTP clients will refuse to use such a tool.
 func (s *Server) AddTool(tool Tool) {
-	if tool.InputSchema == nil {
+	switch schema := tool.InputSchema.(type) {
+	case nil:
 		tool.InputSchema = InputSchema{}
+	case *InputSchema: // enforced like the value it points to
+		tool.InputSchema = InputSchema{}
+		if schema != nil {
+			tool.InputSchema = *schema
+		}
 	}
 	var err error
 	if tool.paramHeaders, err = paramHeadersFromSchema(tool.InputSchema); err != nil {
@@ -361,7 +367,7 @@ func (s *Server) dispatch(ctx context.Context, req *request) any {
 			result = s.handleLegacy(req)
 		}
 		if result == nil {
-			rerr = NewJSONRPCError(req.respID(), ErrCodeMethodNotFound, fmt.Sprintf("Method not found: %s", req.method))
+			rerr = NewJSONRPCError(req.respID(), ErrCodeMethodNotFound, "Method not found: "+clip(req.method))
 		}
 	}
 	if rerr != nil {
@@ -420,7 +426,18 @@ func (s *Server) handleNotification(method string) {
 	}
 }
 
+// clip bounds client-supplied text echoed in an error, so that a huge name
+// cannot come back as an even bigger response.
+func clip(s string) string {
+	const max = 200
+	if len(s) <= max {
+		return s
+	}
+	return strings.ToValidUTF8(s[:max], "") + "..."
+}
+
 func unsupportedVersionError(id any, requested string) *JSONRPCError {
+	requested = clip(requested)
 	return NewJSONRPCErrorWithData(id, ErrCodeUnsupportedProtocolVersion,
 		fmt.Sprintf("Unsupported protocol version: %s", requested),
 		map[string]any{
@@ -647,7 +664,7 @@ func (s *Server) handleToolsCall(ctx context.Context, req *request) (any, *JSONR
 	rt, meta := s.decorateResult(req)
 	res := toolCallResult{ResultType: rt, Meta: meta}
 	if !ok {
-		msg := fmt.Sprintf("Unknown tool: %s", name)
+		msg := "Unknown tool: " + clip(name)
 		if req.modern {
 			return invalid(msg)
 		}
@@ -738,7 +755,7 @@ func (s *Server) handleResourcesRead(ctx context.Context, req *request) (any, *J
 	res, ok := s.resources[uri]
 	s.mu.RUnlock()
 	if !ok {
-		return nil, NewJSONRPCError(req.respID(), ErrCodeInvalidParams, fmt.Sprintf("Unknown resource: %s", uri))
+		return nil, NewJSONRPCError(req.respID(), ErrCodeInvalidParams, "Unknown resource: "+clip(uri))
 	}
 
 	content, err := s.invokeResource(ctx, res)
@@ -806,11 +823,17 @@ func (s *Server) handlePromptsGet(ctx context.Context, req *request) (any, *JSON
 	prompt, ok := s.prompts[name]
 	s.mu.RUnlock()
 	if !ok {
-		return invalid(fmt.Sprintf("Unknown prompt: %s", name))
+		return invalid("Unknown prompt: " + clip(name))
 	}
 	for _, a := range prompt.Arguments {
-		if a.Required && args[a.Name] == nil {
-			return invalid(fmt.Sprintf("Invalid params: missing required argument %q", a.Name))
+		_, isString := args[a.Name].(string)
+		if args[a.Name] == nil {
+			if a.Required {
+				return invalid(fmt.Sprintf("Invalid params: missing required argument %q", a.Name))
+			}
+			delete(args, a.Name) // null means not sent
+		} else if !isString { // MCP prompt arguments are always strings
+			return invalid(fmt.Sprintf("Invalid params: argument %q must be a string", a.Name))
 		}
 	}
 

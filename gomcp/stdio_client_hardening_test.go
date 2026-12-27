@@ -23,6 +23,12 @@ func shellServer(t *testing.T, script string) *StdioClient {
 	return c
 }
 
+func shortCtx(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 // The server's own requests share our id space only by accident; one must
 // not be taken for the response to a pending call.
 func TestStdioClientIgnoresServerRequests(t *testing.T) {
@@ -104,5 +110,86 @@ func TestStdioClientSendsCancelled(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("no cancellation notice")
 		}
+	}
+}
+
+// Some legacy servers exit, or go silent, when anything but initialize comes
+// first, so that is what a stdio server must be sent first.
+func TestStdioInitializeComesFirst(t *testing.T) {
+	t.Parallel()
+	c := shellServer(t, `read l; case "$l" in *'"initialize"'*) ;; *) exit 1 ;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"old","version":"1"}}}'
+read l`)
+	res, err := c.Initialize(shortCtx(t), "c", "1")
+	if err != nil || res.ProtocolVersion != ProtocolVersion20250618 {
+		t.Fatalf("Initialize = %+v, %v", res, err)
+	}
+}
+
+func TestStdioInitializeModernOnlyServer(t *testing.T) {
+	t.Parallel()
+	c := shellServer(t, `read l
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+read l; case "$l" in *'"server/discover"'*) ;; *) exit 1 ;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2026-07-28"]}}'
+read l`)
+	res, err := c.Initialize(shortCtx(t), "c", "1")
+	if err != nil || res.ProtocolVersion != ProtocolVersion20260728 {
+		t.Fatalf("Initialize = %+v, %v", res, err)
+	}
+}
+
+// A server that cannot read a request's id answers with a null one. The
+// caller must see that error rather than wait forever.
+func TestStdioNullIDErrorReachesCaller(t *testing.T) {
+	t.Parallel()
+	c := shellServer(t, `read l; echo '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"too large"}}'; read l`)
+	_, err := c.CallTool(shortCtx(t), "x", nil)
+	var re *RPCError
+	if !errors.As(err, &re) || re.Code != ErrCodeInvalidRequest {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// While the server is not reading, calls whose context ends in the queue must
+// neither pile up nor run later.
+func TestStdioQueuedCallsAreDropped(t *testing.T) {
+	t.Parallel()
+	log := filepath.Join(t.TempDir(), "log")
+	resume := log + ".go"
+	c := shellServer(t, `while [ ! -e '`+resume+`' ]; do sleep 0.02; done; cat >'`+log+`'`)
+	big := map[string]any{"a": strings.Repeat("x", 1<<20)}
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		if _, err := c.CallTool(ctx, "t", big); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v", err)
+		}
+		cancel()
+	}
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := c.CallTool(done, "t", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if err := os.WriteFile(resume, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(got, "notifications/cancelled"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no cancellation in %d bytes", len(got))
+		}
+		b, _ := os.ReadFile(log)
+		got = string(b)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), `"tools/call"`); n != 1 {
+		t.Errorf("server received %d calls, want only the one already started", n)
 	}
 }

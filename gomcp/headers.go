@@ -29,6 +29,12 @@ const (
 
 	schemaHeaderKey = "x-mcp-header"
 	maxSafeInteger  = 1<<53 - 1
+
+	// Clients walk schemas supplied by servers they need not trust. These
+	// limits keep the cost proportional to the schema's size.
+	maxHeaderDepth  = 64
+	maxParamHeaders = 256
+	maxSchemaErrors = 8
 )
 
 // nameParam is the param that Mcp-Name mirrors for method ("" for none).
@@ -82,7 +88,8 @@ type paramHeader struct {
 
 // paramHeadersFromSchema collects the x-mcp-header annotations of an input
 // schema. An invalid annotation is an error: the spec has clients refuse such
-// a tool, since the header could not be relied on.
+// a tool, since the header could not be relied on. The valid bindings are
+// returned regardless, so one typo does not disarm a server's other checks.
 func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 	b, err := json.Marshal(schema)
 	if err != nil {
@@ -96,47 +103,51 @@ func paramHeadersFromSchema(schema any) ([]paramHeader, error) {
 		return nil, err
 	}
 	var out []paramHeader
-	if err := walkSchema(root, nil, true, &out); err != nil {
-		return nil, err
-	}
+	var errs []error
+	walkSchema(root, nil, true, &out, &errs)
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
-	for i, h := range out {
-		for _, other := range out[:i] {
-			if strings.EqualFold(h.name, other.name) {
-				return nil, fmt.Errorf("duplicate %s %q", schemaHeaderKey, h.name)
-			}
+	seen := make(map[string]bool, len(out))
+	for _, h := range out {
+		name := strings.ToLower(h.name)
+		if seen[name] {
+			errs = append(errs, fmt.Errorf("duplicate %s %q", schemaHeaderKey, h.name))
 		}
+		seen[name] = true
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // walkSchema visits a schema node. reachable is true only along a chain of
 // "properties" keywords from the root, the one place annotations may appear.
-func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) error {
+func walkSchema(node any, path []string, reachable bool, out *[]paramHeader, errs *[]error) {
+	if len(*errs) >= maxSchemaErrors {
+		return
+	}
 	if list, ok := node.([]any); ok {
 		for _, n := range list {
-			if err := walkSchema(n, path, false, out); err != nil {
-				return err
-			}
+			walkSchema(n, path, false, out, errs)
 		}
-		return nil
+		return
 	}
 	schema, ok := node.(map[string]any)
 	if !ok {
-		return nil
+		return
 	}
 	if raw, ok := schema[schemaHeaderKey]; ok {
 		name, _ := raw.(string)
 		typ, _ := schema["type"].(string)
 		switch {
+		case len(*out) >= maxParamHeaders:
+			*errs = append(*errs, fmt.Errorf("more than %d %s annotations", maxParamHeaders, schemaHeaderKey))
 		case !reachable || len(path) == 0:
-			return fmt.Errorf("%s is only allowed on properties reachable through \"properties\" alone", schemaHeaderKey)
+			*errs = append(*errs, fmt.Errorf("%s is only allowed on properties reachable through \"properties\" alone", schemaHeaderKey))
 		case !isHeaderToken(name):
-			return fmt.Errorf("property %q: invalid %s name %q", strings.Join(path, "."), schemaHeaderKey, name)
+			*errs = append(*errs, fmt.Errorf("property %q: invalid %s name %q", strings.Join(path, "."), schemaHeaderKey, name))
 		case typ != "string" && typ != "integer" && typ != "boolean":
-			return fmt.Errorf("property %q: %s requires type string, integer, or boolean", strings.Join(path, "."), schemaHeaderKey)
+			*errs = append(*errs, fmt.Errorf("property %q: %s requires type string, integer, or boolean", strings.Join(path, "."), schemaHeaderKey))
+		default:
+			*out = append(*out, paramHeader{path: path, name: name, integer: typ == "integer"})
 		}
-		*out = append(*out, paramHeader{path: path, name: name, integer: typ == "integer"})
 	}
 	for key, v := range schema {
 		switch key {
@@ -144,19 +155,18 @@ func walkSchema(node any, path []string, reachable bool, out *[]paramHeader) err
 			continue // data, not schemas
 		case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
 			subs, _ := v.(map[string]any)
+			if len(path) >= maxHeaderDepth && len(subs) > 0 {
+				*errs = append(*errs, fmt.Errorf("properties nested more than %d deep in a schema that uses %s", maxHeaderDepth, schemaHeaderKey))
+				return
+			}
 			for name, sub := range subs {
 				subPath := append(append([]string(nil), path...), name)
-				if err := walkSchema(sub, subPath, reachable && key == "properties", out); err != nil {
-					return err
-				}
+				walkSchema(sub, subPath, reachable && key == "properties", out, errs)
 			}
 		default:
-			if err := walkSchema(v, path, false, out); err != nil {
-				return err
-			}
+			walkSchema(v, path, false, out, errs)
 		}
 	}
-	return nil
 }
 
 // isHeaderToken reports whether s is an RFC 9110 token (1*tchar).
@@ -230,6 +240,10 @@ func singleHeader(h http.Header, name string) (value string, present bool, err e
 
 // checkHTTPHeaders cross-checks the MCP headers of a POST with its body. Call
 // it after checkEnvelope. A non-nil result is answered with HTTP 400.
+//
+// Only 2026-07-28 requests must carry the headers, but any request that does
+// carry one must not contradict it: otherwise omitting the version would be
+// enough to show a gateway one call and this server another.
 func (s *Server) checkHTTPHeaders(h http.Header, req *request) *JSONRPCError {
 	mismatch := func(err error) *JSONRPCError {
 		return NewJSONRPCError(req.respID(), ErrCodeHeaderMismatch, "Header mismatch: "+err.Error())
@@ -239,66 +253,57 @@ func (s *Server) checkHTTPHeaders(h http.Header, req *request) *JSONRPCError {
 		return mismatch(err)
 	}
 
-	if req.version == "" {
-		switch {
-		case !hasVer:
-			return nil // legacy client, or initialize
-		case ver == ProtocolVersion20260728 && req.isNotification():
-			return checkMethodHeader(h, req, false, mismatch)
-		case ver == ProtocolVersion20260728:
-			return NewJSONRPCError(req.respID(), ErrCodeInvalidParams,
-				"Invalid params: missing required _meta "+metaKeyProtocolVersion)
-		case !isSupportedProtocolVersion(ver) && req.method != "initialize":
-			return unsupportedVersionError(req.respID(), ver)
-		}
-		return nil
-	}
-
-	if hasVer && ver != req.version {
-		return mismatch(fmt.Errorf("%s does not match the version in _meta", headerProtocolVersion))
-	}
-	if !req.modern {
-		return nil
-	}
-	if req.isNotification() {
-		return checkMethodHeader(h, req, false, mismatch)
-	}
-	if !hasVer {
+	required := req.modern && !req.isNotification()
+	switch {
+	case !hasVer && required:
 		return mismatch(fmt.Errorf("missing required header %s", headerProtocolVersion))
+	case !hasVer: // legacy client, or initialize
+	case req.version != "" && ver != req.version:
+		return mismatch(fmt.Errorf("%s does not match the version in _meta", headerProtocolVersion))
+	case req.version == "" && ver == ProtocolVersion20260728 && !req.isNotification():
+		return NewJSONRPCError(req.respID(), ErrCodeInvalidParams,
+			"Invalid params: missing required _meta "+metaKeyProtocolVersion)
+	case req.version == "" && req.method != "initialize" && !s.acceptsVersionHeader(ver):
+		return unsupportedVersionError(req.respID(), ver)
 	}
-	if e := checkMethodHeader(h, req, true, mismatch); e != nil {
-		return e
-	}
-	if key := nameParam(req.method); key != "" {
-		body, berr := req.str(key)
-		if _, present := req.params[key]; present && berr == nil {
-			if err := checkValueHeader(h, headerName, func(v string) bool { return v == body }); err != nil {
-				return mismatch(err)
-			}
-		}
-		if req.method == "tools/call" && berr == nil {
-			if err := s.checkParamHeaders(h, body, req); err != nil {
-				return mismatch(err)
-			}
-		}
-	}
-	return nil
-}
 
-func checkMethodHeader(h http.Header, req *request, required bool, mismatch func(error) *JSONRPCError) *JSONRPCError {
-	method, present, err := singleHeader(h, headerMethod)
+	method, hasMethod, err := singleHeader(h, headerMethod)
 	switch {
 	case err != nil:
 		return mismatch(err)
-	case !present && required:
+	case !hasMethod && required:
 		return mismatch(fmt.Errorf("missing required header %s", headerMethod))
-	case present && method != req.method:
+	case hasMethod && method != req.method: // compared raw: only names and params may be Base64
 		return mismatch(fmt.Errorf("%s does not match the request body", headerMethod))
+	}
+	key := nameParam(req.method)
+	if key == "" {
+		return nil
+	}
+	target, err := req.str(key)
+	if _, present := req.params[key]; !present || err != nil {
+		return nil // dispatch reports the bad params
+	}
+	if err := checkValueHeader(h, headerName, required, func(v string) bool { return v == target }); err != nil {
+		return mismatch(err)
+	}
+	if req.method == "tools/call" {
+		if err := s.checkParamHeaders(h, target, req, required); err != nil {
+			return mismatch(err)
+		}
 	}
 	return nil
 }
 
-func (s *Server) checkParamHeaders(h http.Header, tool string, req *request) error {
+// acceptsVersionHeader also allows a version configured with
+// SetProtocolVersion, since initialize may have handed that one out.
+func (s *Server) acceptsVersionHeader(v string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return isSupportedProtocolVersion(v) || v == s.protocolVer
+}
+
+func (s *Server) checkParamHeaders(h http.Header, tool string, req *request, required bool) error {
 	s.mu.RLock()
 	bindings := s.tools[tool].paramHeaders
 	s.mu.RUnlock()
@@ -317,19 +322,22 @@ func (s *Server) checkParamHeaders(h http.Header, tool string, req *request) err
 			}
 			continue
 		}
-		if err := checkValueHeader(h, headerParamPrefix+b.name, func(v string) bool { return b.matches(v, arg) }); err != nil {
+		if err := checkValueHeader(h, headerParamPrefix+b.name, required, func(v string) bool { return b.matches(v, arg) }); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// checkValueHeader requires name to be present once, well-encoded, and equal
-// to the body's value.
-func checkValueHeader(h http.Header, name string, matches func(string) bool) error {
+// checkValueHeader requires name to be well-encoded, not repeated, and equal
+// to the body's value; required says whether it may be missing.
+func checkValueHeader(h http.Header, name string, required bool, matches func(string) bool) error {
 	raw, present, err := singleHeader(h, name)
 	if err != nil {
 		return err
+	}
+	if !present && !required {
+		return nil
 	}
 	if !present {
 		return fmt.Errorf("missing required header %s", name)

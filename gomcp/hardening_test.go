@@ -64,7 +64,9 @@ func TestMessageClassification(t *testing.T) {
 		`{"jsonrpc":"1.0","method":"x"}`: "-32600",
 		`{"jsonrpc":"2.0","id":1,"METHOD":"ping"}`:                                            "-32600", // keys are case-sensitive
 		`{"jsonrpc":"2.0","id":1,"method":"nope","METHOD":"ping"}`:                            "-32601",
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[]}`:                          "-32602",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[1]}`:                         "-32602",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[ ]}`:                         `"tools":[]`, // PHP's empty map
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":[]}}`:                `"tools":[]`,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":1}}`:                "-32602",
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`:                                      "-32602",
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","arguments":[]}}`: "-32602",
@@ -72,6 +74,56 @@ func TestMessageClassification(t *testing.T) {
 		got := strings.Join(serve(t, srv, in), "\n")
 		if want == "" && got != "" || !strings.Contains(got, want) {
 			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestErrorsDoNotAmplifyInput(t *testing.T) {
+	srv := NewServer("e", "1")
+	huge := strings.Repeat("<", 1<<20)
+	for _, in := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"` + huge + `"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + huge + `"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"` + huge + `"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"` + huge + `"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"` + huge + `"}}}`,
+	} {
+		if got := strings.Join(serve(t, srv, in), ""); got == "" || len(got) > 8192 {
+			t.Errorf("%.60s: %d bytes back", in, len(got))
+		}
+	}
+}
+
+func TestNullAndMistypedArguments(t *testing.T) {
+	srv := NewServer("n", "1")
+	var got map[string]any
+	srv.AddTool(Tool{
+		Name: "t",
+		// A pointer is enforced just like a value.
+		InputSchema: &InputSchema{Properties: map[string]Property{"n": {Type: "integer"}, "r": {Type: "string"}}, Required: []string{"r"}},
+		Handler:     func(_ context.Context, args map[string]any) (string, error) { got = args; return "ran", nil },
+	})
+	srv.AddPrompt(Prompt{
+		Name:      "p",
+		Arguments: []PromptArg{{Name: "a"}},
+		Handler:   func(_ context.Context, args map[string]any) ([]PromptMessage, error) { got = args; return nil, nil },
+	})
+	for _, tc := range []struct{ method, params, want string }{
+		{"tools/call", `"name":"t","arguments":{"r":"x","n":null}`, "ran"},
+		{"tools/call", `"name":"t","arguments":{"r":"x","n":"1"}`, "must be of type integer"},
+		{"tools/call", `"name":"t","arguments":{"r":null}`, "missing required"},
+		{"prompts/get", `"name":"p","arguments":{"a":null}`, `"messages"`},
+		{"prompts/get", `"name":"p","arguments":{"a":5}`, "-32602"},
+	} {
+		got = nil
+		out := strings.Join(serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"`+tc.method+`","params":{`+tc.params+`}}`), "")
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("%s: %s, want %s", tc.params, out, tc.want)
+		}
+		for k, v := range got {
+			if v == nil {
+				t.Errorf("%s: handler saw a null %q", tc.params, k)
+			}
 		}
 	}
 }
@@ -256,6 +308,7 @@ func TestHTTPModernHeaders(t *testing.T) {
 	call := modernReq("tools/call", `"name":"t"`)
 	region := modernReq("tools/call", `"name":"t","arguments":{"region":"eu","n":42}`)
 	legacy := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	legacyCall := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{"region":"eu"}}}`
 	note := `{"jsonrpc":"2.0","method":"notifications/x"}`
 
 	for _, tc := range []struct {
@@ -271,6 +324,7 @@ func TestHTTPModernHeaders(t *testing.T) {
 		{"missing method", list, []string{ver, v26}, 400, "-32020"},
 		{"method mismatch", call, []string{ver, v26, m, "tools/list", n, "t"}, 400, "-32020"},
 		{"method is case-sensitive", list, []string{ver, v26, m, "Tools/List"}, 400, "-32020"},
+		{"method is never Base64", list, []string{ver, v26, m, "=?base64?dG9vbHMvbGlzdA==?="}, 400, "-32020"},
 		{"repeated method", list, []string{ver, v26, m, "tools/list", m, "tools/call"}, 400, "-32020"},
 
 		{"valid call", call, []string{ver, v26, m, "tools/call", n, "t"}, 200, `"ok"`},
@@ -293,7 +347,11 @@ func TestHTTPModernHeaders(t *testing.T) {
 		{"legacy without header", legacy, nil, 200, `"tools"`},
 		{"legacy with header", legacy, []string{ver, "2025-06-18"}, 200, `"tools"`},
 		{"legacy unsupported header", legacy, []string{ver, "1999-01-01"}, 400, "-32022"},
-		{"legacy ignores Mcp-Method", legacy, []string{ver, "2025-11-25", m, "x"}, 200, `"tools"`},
+		{"legacy with contradicting Mcp-Method", legacy, []string{ver, "2025-11-25", m, "x"}, 400, `-32020`},
+		{"contradicting Mcp-Method without any version", legacy, []string{m, "x"}, 400, `-32020`},
+		{"contradicting Mcp-Name without any version", legacyCall, []string{n, "safe"}, 400, `-32020`},
+		{"contradicting Mcp-Param without any version", legacyCall, []string{"Mcp-Param-Region", "us"}, 400, `-32020`},
+		{"legacy with agreeing headers", legacyCall, []string{m, "tools/call", n, "t", "Mcp-Param-Region", "eu"}, 200, `"ok"`},
 		{"initialize negotiates regardless", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, []string{ver, "2099-01-01"}, 200, "2025-11-25"},
 		{"legacy unknown method", `{"jsonrpc":"2.0","id":1,"method":"nope"}`, nil, 200, "-32601"},
 	} {
@@ -301,6 +359,16 @@ func TestHTTPModernHeaders(t *testing.T) {
 		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) {
 			t.Errorf("%s: %d %s, want %d %s", tc.name, w.Code, w.Body, tc.status, tc.want)
 		}
+	}
+}
+
+// initialize hands out the configured version, so the next request, which has
+// to repeat it in a header, must be accepted.
+func TestHTTPConfiguredVersionHeader(t *testing.T) {
+	srv := NewServer("v", "1")
+	srv.SetProtocolVersion("2025-99-99")
+	if w := post(t, srv.Handler(), testPing, "MCP-Protocol-Version", "2025-99-99"); w.Code != 200 {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }
 
@@ -364,6 +432,18 @@ func TestParamHeadersFromSchema(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: got %q (%v), want %q", tc.schema, got, err, tc.want)
 		}
+	}
+}
+
+// One bad annotation must not switch off the tool's valid ones.
+func TestInvalidAnnotationKeepsOthersEnforced(t *testing.T) {
+	srv := NewServer("a", "1")
+	srv.AddTool(okTool("t", InputSchema{Properties: map[string]Property{
+		"region": {Type: "string", Header: "Region"}, "amount": {Type: "number", Header: "Amount"}}}))
+	w := post(t, srv.Handler(), modernReq("tools/call", `"name":"t","arguments":{"region":"us"}`),
+		"MCP-Protocol-Version", ProtocolVersion20260728, "Mcp-Method", "tools/call", "Mcp-Name", "t", "Mcp-Param-Region", "eu")
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "-32020") {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }
 
@@ -566,5 +646,85 @@ func TestClientReturnsBeforeSSEStreamCloses(t *testing.T) {
 	defer cancel()
 	if _, err := NewHTTPClient(ts.URL).ListTools(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// --- hostile servers ---
+
+// rpcFunc is an rpcCaller answering every call with fn's result.
+type rpcFunc func(msg outbound) string
+
+func (f rpcFunc) call(_ context.Context, msg outbound, out any) error {
+	return json.Unmarshal([]byte(f(msg)), out)
+}
+func (f rpcFunc) notify(context.Context, outbound) error { return nil }
+
+func TestListAllLimits(t *testing.T) {
+	list := func(f rpcFunc) ([]Tool, error) {
+		return listAll[Tool](t.Context(), &clientCore{c: f}, "tools/list", "tools")
+	}
+	page := 0
+	padding := strings.Repeat(" ", int(MaxResponseBytes/2))
+	if _, err := list(func(outbound) string {
+		page++
+		return fmt.Sprintf(`{"tools":[%s],"nextCursor":"%d"}`, padding, page)
+	}); err == nil || page > 3 {
+		t.Errorf("total size: err = %v after %d pages", err, page)
+	}
+	if _, err := list(func(outbound) string { return `{"tools":[],"nextCursor":"same"}` }); err == nil {
+		t.Error("a repeated cursor must end the listing")
+	}
+	// Off-spec, but harmless: the cursor goes back exactly as it came.
+	tools, err := list(func(msg outbound) string {
+		if raw, _ := msg.params["cursor"].(json.RawMessage); string(raw) == "7" {
+			return `{"tools":[{"name":"b"}],"nextCursor":null}`
+		}
+		return `{"tools":[{"name":"a"}],"nextCursor":7}`
+	})
+	if err != nil || len(tools) != 2 {
+		t.Errorf("numeric cursor: %v, %v", tools, err)
+	}
+}
+
+func TestParamHeaderLimits(t *testing.T) {
+	leaf := `{"type":"string","x-mcp-header":"A"}`
+	deep := strings.Repeat(`{"properties":{"p":`, 4000) + leaf + strings.Repeat(`}}`, 4000)
+	var wide strings.Builder
+	for i := 0; i < 100_000; i++ {
+		fmt.Fprintf(&wide, `,"p%d":{"type":"string","x-mcp-header":"H%d"}`, i, i)
+	}
+	for name, schema := range map[string]string{
+		"deep": deep,
+		"wide": `{"properties":{` + wide.String()[1:] + `}}`,
+	} {
+		got, err := paramHeadersFromSchema(json.RawMessage(schema))
+		if err == nil || len(got) > maxParamHeaders {
+			t.Errorf("%s: %d bindings, %v", name, len(got), err)
+		}
+	}
+	// Depth alone is fine in a schema without annotations.
+	if _, err := paramHeadersFromSchema(json.RawMessage(strings.Replace(deep, schemaHeaderKey, "x-other", 1))); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestIsResponseTo(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"id":1,"result":{}}`:    true,
+		`{"id":1.0,"result":{}}`:  true,
+		`{"id":"1","result":{}}`:  true,
+		`{"id":null,"error":{}}`:  true,
+		`{"id":null,"result":{}}`: false,
+		`{"id":2,"result":{}}`:    false,
+		`{"id":1.5,"result":{}}`:  false,
+		`{"id":"x","result":{}}`:  false,
+		`{"id":1,"method":"m"}`:   false,
+	} {
+		if got := isResponseTo([]byte(body), 1); got != want {
+			t.Errorf("%s: %v", body, got)
+		}
+	}
+	if _, err := readSSEResponse(strings.NewReader("\ufeffdata: {\"id\":1,\"result\":{}}\n\n"), 1); err != nil {
+		t.Errorf("leading BOM: %v", err)
 	}
 }

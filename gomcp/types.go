@@ -197,6 +197,8 @@ func (s InputSchema) MarshalJSON() ([]byte, error) {
 }
 
 // validate checks args against the schema's required list and property types.
+// A declared optional argument sent as null is removed: null has none of the
+// declared types, so handlers see it as not sent.
 func (s InputSchema) validate(args map[string]any) error {
 	for _, name := range s.Required {
 		if v, ok := args[name]; !ok || v == nil {
@@ -204,7 +206,12 @@ func (s InputSchema) validate(args map[string]any) error {
 		}
 	}
 	for name, v := range args {
-		if p, ok := s.Properties[name]; ok && v != nil && !matchesType(p.Type, v) {
+		p, ok := s.Properties[name]
+		switch {
+		case !ok || p.Type == "null":
+		case v == nil:
+			delete(args, name)
+		case !matchesType(p.Type, v):
 			return fmt.Errorf("argument %q must be of type %s", name, p.Type)
 		}
 	}

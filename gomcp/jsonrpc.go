@@ -116,6 +116,14 @@ func decodeObject(raw []byte) (map[string]json.RawMessage, error) {
 	return obj, nil
 }
 
+// isEmptyArray reports whether raw is []. Some languages (PHP) encode an
+// empty map that way, and it is unambiguous, so it passes for an omitted
+// object where one was optional.
+func isEmptyArray(raw json.RawMessage) bool {
+	var list []json.RawMessage
+	return raw[0] == '[' && json.Unmarshal(raw, &list) == nil && len(list) == 0
+}
+
 // parseMessage decodes one inbound JSON-RPC message. It returns (nil, nil)
 // for a JSON-RPC response: this server sends no requests, so there is
 // nothing to correlate it with and the spec forbids answering it.
@@ -159,7 +167,7 @@ func parseMessage(msg []byte) (*request, *JSONRPCError) {
 	if version != "2.0" || method == "" {
 		return nil, invalid(req.respID())
 	}
-	if raw, ok := obj["params"]; ok {
+	if raw, ok := obj["params"]; ok && !isEmptyArray(raw) {
 		if req.params, err = decodeObject(raw); err != nil {
 			if req.isNotification() {
 				return req, nil // never answered, and no notification needs params
@@ -178,7 +186,7 @@ func parseMessage(msg []byte) (*request, *JSONRPCError) {
 // compatibility probe that advertises what this server speaks.
 func (r *request) checkEnvelope() *JSONRPCError {
 	raw, ok := r.params["_meta"]
-	if !ok {
+	if !ok || isEmptyArray(raw) {
 		return nil
 	}
 	fail := func(msg string) *JSONRPCError {

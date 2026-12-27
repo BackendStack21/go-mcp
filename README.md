@@ -318,6 +318,8 @@ Serves the same JSON-RPC dispatch over the MCP **Streamable HTTP** transport. Ea
 
 A `2026-07-28` request must carry `MCP-Protocol-Version`, `Mcp-Method`, and (for calls and reads) `Mcp-Name` headers that match its body; a mismatch is `400` with JSON-RPC error `-32020`. Its malformed requests get `400` and unknown methods `404`. For older clients, protocol errors stay `200` with a JSON-RPC error body.
 
+Older clients do not send these headers, so a gateway that authorizes on them must refuse requests that lack them. When any request does carry one, it may not contradict the body.
+
 ```go
 srv := gomcp.NewServer("my-server", "1.0.0")
 // ... register tools ...
@@ -339,8 +341,8 @@ out, _ := c.CallTool(ctx, "echo", map[string]any{"message": "hi"})
 
 Methods: `Initialize`, `NotifyInitialized`, `ListTools`, `CallTool`, `ListResources`, `ReadResource`, `ListPrompts`, `GetPrompt`, `Close`.
 
-- `Initialize` probes `server/discover` first and falls back to the legacy handshake, so one client speaks to both generations of server. `NotifyInitialized` is a no-op when the modern protocol was negotiated.
-- List methods follow `nextCursor` and return every page.
+- `Initialize` works with both generations of server. Over HTTP it probes `server/discover` and falls back to the legacy handshake. Over stdio it does the reverse, because some legacy servers exit if anything precedes `initialize`; a server that speaks both therefore gets the legacy protocol there. `NotifyInitialized` is a no-op when the modern protocol was negotiated.
+- List methods follow `nextCursor` and return every page, up to 1000 pages and 64 MiB in total.
 - A server error is a `*gomcp.RPCError` (`Code`, `Message`, `Data`); use `errors.As`.
 - The HTTP client refuses redirects to another origin: tool arguments and credentials go only to the server you named.
 - `Close` on a stdio client gives the server two seconds to exit after stdin closes, then kills it.

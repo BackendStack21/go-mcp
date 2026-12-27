@@ -20,7 +20,7 @@ func TestCheckEnvelope(t *testing.T) {
 		{"null", `null`, "", false, 0},
 		{"unrelated meta", `{"_meta":{"progressToken":1}}`, "", false, 0},
 		{"legacy version in meta", `{"_meta":{` + v + `"2025-11-25"}}`, "2025-11-25", false, 0},
-		{"meta not an object", `{"_meta":[]}`, "", false, ErrCodeInvalidParams},
+		{"meta not an object", `{"_meta":[1]}`, "", false, ErrCodeInvalidParams},
 		{"version not a string", `{"_meta":{` + v + `5}}`, "", false, ErrCodeInvalidParams},
 		{"missing capabilities", `{"_meta":{` + v + `"2026-07-28"}}`, "2026-07-28", false, ErrCodeInvalidParams},
 		{"null capabilities", `{"_meta":{` + v + `"2026-07-28",` + caps + `null}}`, "2026-07-28", false, ErrCodeInvalidParams},
